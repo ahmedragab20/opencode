@@ -10,7 +10,8 @@ permissions:
   - { action: read, resource: "*.env.example", effect: allow }
   - { action: question, resource: "*", effect: deny }
   - { action: browser, resource: "*", effect: deny }
-  - { action: penpot_*, resource: "*", effect: deny }
+  - { action: cloudflare_*, resource: "*", effect: deny }
+  - { action: studio_*, resource: "*", effect: deny }
   # Cannot edit the code under review; may only write into its own run dir.
   - { action: edit, resource: "*", effect: deny }
   - { action: edit, resource: "/Users/ahmedragab/.local/state/opencode/review-pane/**", effect: allow }

@@ -57,7 +57,7 @@ I have ADHD. Shape every reply for that until I say "stop adhd mode".
 
 ### Load only when needed
 
-- **UI and visual design:** default to Penpot MCP for creating, revising or submitting designs, screens, mockups and proposals, including “submit new designs” and “submit new design proposals”. Load `penpot-design` (`~/.agents/skills/penpot-design/SKILL.md`). Submit editable boards and return the verified Penpot link. Use another tool only when I request it. Code-only tasks and technical design discussions stay in their usual workflow.
+- **UI and visual design:** default to the local OpenDesign studio to create, revise or submit screens, mockups and proposals, including “submit new designs” and “submit new design proposals”. Load `local-studio` (`~/.agents/skills/local-studio/SKILL.md`). Submit editable HTML boards and return a checked local review link. Only the lead may share externally through Cloudflare, after an explicit share request for selected boards and reviewers. Respect explicit tool choices. Code-only tasks and technical design discussions stay in their usual workflow.
 - **New JS/TS project, or a toolchain migration:** the `js-toolchain` skill (Bun, oxlint, oxfmt). Existing repos keep their stack.
 - **Security review, or a change to access, auth, secrets, dependencies, infrastructure, agent tools, or untrusted input that reaches SQL, a shell, HTML, file paths or deserialization** (not an ordinary parsing bug)**:** `~/.agents/skills/security-audit/SKILL.md` in guidance mode, with only the relevant companion. A full audit needs an explicit request.
 - **Human code review, plan sign-off or PRs:** the `diffing` skill. Read large diffs in parts. Human verdicts are binding, and GitHub changes need approval every time.

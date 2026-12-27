@@ -42,15 +42,25 @@ environment variables no longer override the global role.
 
 ## Design and permissions
 
-Ask to “submit new design proposals” to use the shared `penpot-design` skill.
-OpenCode connects to the global Penpot MCP server automatically. In Penpot,
-choose **MCP → Connect** in one tab. The account setting persists. Keep that tab
-awake and navigate between files in it; reconnect after a reload or a new tab.
-Use `opencode mcp list` for client status and `/mcps` for sign-in. See
-[Penpot's connection guide](https://help.penpot.app/mcp/#keep-the-penpot-tab-active).
+Ask to “submit new design proposals” to use the shared `local-studio` skill.
+OpenDesign stores editable HTML and versioned reviews locally. Only an explicit
+share request authorizes sending selected boards to Cloudflare. Build is the
+only agent configured to use the read-only `studio` bridge and Cloudflare MCP.
+Use `opencode mcp list` for status
+and `/mcps` for sign-in. Keep account permissions scoped to the deployment.
+
+Run `studio` to launch or focus the OpenDesign desktop canvas on this Mac.
+`studio demo` opens Fieldnotes. `studio <folder>` selects a previously imported
+folder; use Open folder in Studio to grant access the first time.
+`studio status` checks the app and `studio stop` stops its dedicated services.
+`studio serve --dir docs/design --json` prints a URL without opening a tab.
+The dotfiles installer links `scripts/studio.py` as `~/.local/bin/studio`.
+The launcher uses the latest installed nvm
+Node 24. The MCP server runs separately in a macOS sandbox with access to
+numbered snapshots under `~/Ragab/Projects` and no network or write access.
 
 The TUI auto-accepts prompts. Global `tool.use` denials still block matched
-destructive shell commands. Worker and reviewer profiles deny Penpot access.
+destructive shell commands. Worker and reviewer profiles deny Cloudflare access.
 Shell matching covers commands OpenCode can inspect; it cannot isolate arbitrary
 scripts or the setup and verification commands run inside the orchestrator.
 

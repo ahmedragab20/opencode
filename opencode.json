@@ -3,6 +3,12 @@
   "model": "openai/gpt-6.3-astra",
   "compaction": { "auto": true, "buffer": 32000 },
   "agents": {
+    "build": {
+      "permissions": [
+        { "action": "cloudflare_*", "resource": "*", "effect": "ask" },
+        { "action": "studio_*", "resource": "*", "effect": "ask" }
+      ]
+    },
     "general": { "model": "openai/gpt-6.3-astra" },
     "reviewer": { "model": "openai/gpt-6.3-astra" },
     "compaction": { "model": "openai/gpt-6.3-astra" },
@@ -59,7 +65,8 @@
   "permissions": [
     { "action": "shell", "resource": "git *push *", "effect": "ask" },
     { "action": "shell", "resource": "rm -*", "effect": "ask" },
-    { "action": "penpot_submit_feedback", "resource": "*", "effect": "ask" },
+    { "action": "cloudflare_*", "resource": "*", "effect": "deny" },
+    { "action": "studio_*", "resource": "*", "effect": "deny" },
     { "action": "skill", "resource": "android-widget-builder", "effect": "deny" },
     { "action": "skill", "resource": "built-in-browser", "effect": "deny" },
     { "action": "skill", "resource": "chrome-browser", "effect": "deny" },
@@ -78,9 +85,15 @@
   ],
   "mcp": {
     "servers": {
-      "penpot": {
+      "cloudflare": {
         "type": "remote",
-        "url": "https://design.penpot.app/mcp/stream"
+        "url": "https://mcp.cloudflare.com/mcp"
+      },
+      "studio": {
+        "type": "local",
+        "command": ["/usr/bin/python3", "-IB", "/Users/ahmedragab/.config/opencode/scripts/studio.py", "--mcp"],
+        "protocol": "legacy",
+        "pool": true
       }
     }
   }

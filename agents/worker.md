@@ -10,7 +10,8 @@ permissions:
   - { action: question, resource: "*", effect: deny }
   - { action: subagent, resource: "*", effect: deny }
   - { action: browser, resource: "*", effect: deny }
-  - { action: penpot_*, resource: "*", effect: deny }
+  - { action: cloudflare_*, resource: "*", effect: deny }
+  - { action: studio_*, resource: "*", effect: deny }
   - { action: shell, resource: "sudo *", effect: deny }
   - { action: shell, resource: "git *push *", effect: deny }
   - { action: shell, resource: "git *reset *--hard*", effect: deny }
