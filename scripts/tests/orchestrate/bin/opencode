@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Fake server: `opencode api` as panes.py calls it. Shares its state with the fake rex."""
+import fcntl
+import json
+import os
+import sys
+import time
+
+_, method, route = sys.argv[1:4]
+body = json.loads(sys.argv[5]) if len(sys.argv) > 5 else {}
+path, hold = os.environ["FAKE_REX_STATE"], os.environ.get("FAKE_PROMPT_HOLD", "")
+parts = route.split("?")[0].strip("/").split("/")
+LEADS = {"ses_lead": "block:lead", "ses_lead2": "block:lead2"}
+EFFORTS = [{"id": e} for e in ("medium", "high", "xhigh", "max")]
+while parts[-1] == "prompt" and os.path.exists(hold):
+    time.sleep(0.05)
+with open(path + ".lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        st = json.load(open(path))
+    except (OSError, ValueError):
+        st = {"n": 0, "panes": {}, "dead": [], "sent": [], "trust": False}
+    sessions, out = st.setdefault("sessions", {}), {}
+    if parts[-1] == "model":
+        out = [{"providerID": "google-ai-plan", "id": "gemini-4-neon", "variants": EFFORTS[:3]},
+               {"providerID": "openai", "id": "gpt-6.3-astra", "variants": EFFORTS}]
+    elif parts[-1] == "active":
+        # A worker's turn lasts until it reports or its pane is closed.
+        out = {s: {} for s, v in sessions.items() if v.get("busy") and not st["panes"][v["pane"]]["closed"]}
+    elif parts[-1] == "session" and method == "POST":
+        if st["trust"]:
+            sys.exit("the server refused the session")
+        out = {"id": f"ses_w{len(sessions) + 1}"}
+        sessions[out["id"]] = {"model": body["model"], "cwd": body["location"]["directory"]}
+    elif parts[-1] == "prompt" and parts[-2] in LEADS:
+        st["sent"].append({"to": LEADS[parts[-2]], "text": body["text"]})
+    elif parts[-1] == "prompt":
+        sessions[parts[-2]]["busy"] = True
+        st["panes"][sessions[parts[-2]]["pane"]]["prompt"] = body["text"]
+    elif parts[-1] == "interrupt":
+        sessions[parts[-2]]["busy"] = False
+    json.dump(st, open(path, "w"), indent=1)
+print(json.dumps({"data": out}))

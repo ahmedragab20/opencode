@@ -1,15 +1,39 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "provider": {
-    "cursor": {
-      "plugin": {
-        "cloudIndex": {
-          "bootstrapOnLoad": false
-        },
-        "indexWatcher": {
-          "enabled": false
+  "model": "openai/gpt-6.3-astra",
+  "compaction": { "auto": true, "buffer": 32000 },
+  "agents": {
+    "worker": { "model": "google-ai-plan/gemini-helium#high" },
+    "explore": { "model": "openai/gpt-6-luna#medium" }
+  },
+  "providers": {
+    "opencode": { "settings": { "chunkTimeout": 300000 } },
+    "opencode-go": { "settings": { "chunkTimeout": 300000 } },
+    "openai": {
+      "models": {
+        "gpt-6.3-astra": {
+          "settings": {
+            "compaction": { "type": "native" }
+          }
         }
       }
     }
-  }
+  },
+  "permissions": [
+    { "action": "skill", "resource": "android-widget-builder", "effect": "deny" },
+    { "action": "skill", "resource": "built-in-browser", "effect": "deny" },
+    { "action": "skill", "resource": "chrome-browser", "effect": "deny" },
+    { "action": "skill", "resource": "computer-use", "effect": "deny" },
+    { "action": "skill", "resource": "deep-research", "effect": "deny" },
+    { "action": "skill", "resource": "docs", "effect": "deny" },
+    { "action": "skill", "resource": "docx", "effect": "deny" },
+    { "action": "skill", "resource": "google-workspace", "effect": "deny" },
+    { "action": "skill", "resource": "import-memory", "effect": "deny" },
+    { "action": "skill", "resource": "iphone-widget-builder", "effect": "deny" },
+    { "action": "skill", "resource": "morning", "effect": "deny" },
+    { "action": "skill", "resource": "pdf", "effect": "deny" },
+    { "action": "skill", "resource": "pptx", "effect": "deny" },
+    { "action": "skill", "resource": "skill-creator", "effect": "deny" },
+    { "action": "skill", "resource": "xlsx", "effect": "deny" }
+  ]
 }

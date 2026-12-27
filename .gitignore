@@ -39,7 +39,11 @@ dist/
 build/
 coverage/
 .cache/
+__pycache__/
 
 # OpenCode local state / cache
 .opencode/
 *.tmp
+
+# Background server password
+service.json
