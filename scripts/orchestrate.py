@@ -8,7 +8,9 @@ Invoke as: python3 /Users/ahmedragab/.config/opencode/scripts/orchestrate.py <su
 
 import importlib.util
 import os
+import re
 import time
+from functools import cache
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
@@ -18,12 +20,37 @@ spec.loader.exec_module(core)
 
 core.SCRIPT = os.path.abspath(__file__)
 core.WORKER_PANE = str(Path(core.SCRIPT).with_name("worker-pane.py"))
-worker, escalation = core.wp().worker, core.wp().escalation
+core.MODEL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._:-]*)+")
+worker = core.wp().worker
 core.ROUTES = [(worker[0], "medium"), worker, (worker[0], "xhigh"),
-               (escalation[0], "xhigh"), (escalation[0], "max")]
+               ("lead", "xhigh"), ("lead", "max")]
 
-original = {name: getattr(core, name) for name in ("recover", "lead_alive", "worker_state", "cmd_watch")}
+original = {name: getattr(core, name) for name in ("route", "recover", "lead_alive", "worker_state", "cmd_watch")}
 taken_over = []
+
+
+@cache
+def lead_settings():
+    """One snapshot per CLI invocation. No lookup for worker-only plans or watch."""
+    wp = core.wp()
+    model, _ = wp.lead_role()
+    try:
+        variants = wp.model_catalog(os.getcwd()).get(tuple(model.split("/", 1)), [])
+    except (RuntimeError, OSError, ValueError):
+        variants = []  # The pane launcher still checks in the actual worktree.
+    return model, variants
+
+
+def route(task):
+    model, effort = original["route"](task)
+    if model != "lead":
+        return model, effort
+    model, variants = lead_settings()
+    # Only automatic tier choices may step down. Explicit efforts are checked as requested.
+    if variants and (task.get("bumps") or not task.get("effort")):
+        levels = core.EFFORTS[:core.EFFORTS.index(effort) + 1]
+        effort = next((level for level in reversed(levels) if level in variants), effort)
+    return model, effort
 
 
 def recover(state):
@@ -78,7 +105,7 @@ def watch(args):
                    "next": ["nothing to do: end your turn and leave the run alone"]})
 
 
-core.recover, core.cmd_watch = recover, watch
+core.route, core.recover, core.cmd_watch = route, recover, watch
 core.lead_alive = lambda state: False if taken_over else original["lead_alive"](state)
 
 if __name__ == "__main__":

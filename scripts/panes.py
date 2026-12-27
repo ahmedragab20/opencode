@@ -10,6 +10,7 @@ to the lead as a queued prompt on its session, not as typed keystrokes.
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-DEFAULT_PROVIDER = "claude-agent"
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "opencode.json"
 
 
 def state_root():
@@ -80,17 +81,25 @@ def current_session():
     return sid
 
 
-def parse_model(model, effort):
-    """`opus` → claude-agent/opus; `provider/model#variant` is taken as given.
+def configured_model(config, agent=None, *, default_effort=None):
+    """The global lead or a named agent in opencode.json."""
+    ref = config["agents"][agent]["model"] if agent else config["model"]
+    model, _, variant = ref.partition("#")
+    return model, variant or default_effort
 
-    An explicit effort wins over a `#variant` suffix.
-    """
+
+def parse_model(model, effort):
+    """Use a full provider/model reference. An explicit effort wins over #variant."""
     ref, _, variant = model.partition("#")
-    provider, _, model_id = ref.rpartition("/")
+    provider, _, model_id = ref.partition("/")
+    if re.search(r"(?<![a-z])opus(?![a-z])", model_id or ref, re.IGNORECASE):
+        raise RuntimeError("Opus is disabled. Use the configured role or a different provider/model.")
+    if not provider or not model_id:
+        raise RuntimeError("expected a full provider/model reference")
     variant = effort or variant or None
     if variant and variant not in EFFORTS:
         raise RuntimeError(f"invalid effort {variant!r} — expected one of {', '.join(EFFORTS)}")
-    out = {"providerID": provider or DEFAULT_PROVIDER, "id": model_id}
+    out = {"providerID": provider, "id": model_id}
     if variant:
         out["variant"] = variant
     return out

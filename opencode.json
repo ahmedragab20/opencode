@@ -3,12 +3,15 @@
   "model": "openai/gpt-6.3-astra",
   "compaction": { "auto": true, "buffer": 32000 },
   "agents": {
+    "general": { "model": "openai/gpt-6.3-astra" },
+    "reviewer": { "model": "openai/gpt-6.3-astra" },
+    "compaction": { "model": "openai/gpt-6.3-astra" },
+    "summary": { "model": "openai/gpt-6.3-astra" },
+    "title": { "model": "openai/gpt-6.3-astra" },
     "worker": { "model": "google-ai-plan/gemini-helium#high" },
     "explore": { "model": "openai/gpt-6-luna#medium" }
   },
   "providers": {
-    "opencode": { "settings": { "chunkTimeout": 300000 } },
-    "opencode-go": { "settings": { "chunkTimeout": 300000 } },
     "openai": {
       "models": {
         "gpt-6.3-astra": {
@@ -19,7 +22,44 @@
       }
     }
   },
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "openai", "effect": "allow" },
+    { "action": "provider.use", "resource": "google-ai-plan", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:sudo *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git *push *--force*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git *push *-f *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git *push *+*:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git *reset *--hard*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git *clean *-*f*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -r*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -R*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fr*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fR*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm * -r*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm * -R*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm --recursive*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:chmod *777 *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:chmod *-R*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:chown *-R*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:pkill *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:killall *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:sh", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:bash", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:zsh", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:mkfs*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:dd *of=/dev/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:fdisk *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:parted *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:shutdown *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:reboot *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:halt *", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*/opencode/service.json", "effect": "deny" }
+  ],
   "permissions": [
+    { "action": "shell", "resource": "git *push *", "effect": "ask" },
+    { "action": "shell", "resource": "rm -*", "effect": "ask" },
+    { "action": "penpot_submit_feedback", "resource": "*", "effect": "ask" },
     { "action": "skill", "resource": "android-widget-builder", "effect": "deny" },
     { "action": "skill", "resource": "built-in-browser", "effect": "deny" },
     { "action": "skill", "resource": "chrome-browser", "effect": "deny" },
@@ -35,5 +75,13 @@
     { "action": "skill", "resource": "pptx", "effect": "deny" },
     { "action": "skill", "resource": "skill-creator", "effect": "deny" },
     { "action": "skill", "resource": "xlsx", "effect": "deny" }
-  ]
+  ],
+  "mcp": {
+    "servers": {
+      "penpot": {
+        "type": "remote",
+        "url": "https://design.penpot.app/mcp/stream"
+      }
+    }
+  }
 }

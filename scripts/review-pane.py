@@ -25,10 +25,6 @@ import panes  # noqa: E402
 SCRIPT = os.path.abspath(__file__)
 TEMPLATE_PATH = os.path.join(os.path.dirname(SCRIPT), "reviewer-prompt.md")
 AGENT = "reviewer"
-# Built-in defaults. Override per machine with REVIEW_PANE_MODEL / REVIEW_PANE_EFFORT /
-# REVIEW_PANE_MAX_ROUNDS, or per loop with spawn's --model / --effort / --max-rounds.
-DEFAULT_MODEL = "claude-agent/opus"
-DEFAULT_EFFORT = "max"
 MAX_ROUNDS = 8
 EFFORTS = panes.EFFORTS
 # A BLOCKED run is kept this long so the next round can chain from it with --prev-run-id.
@@ -146,12 +142,9 @@ def expand_template(run_id, nonce, run_dir, scope, task, cwd):
 
 
 def resolve_settings(args):
-    """Model, effort and round cap: flag > previous round > REVIEW_PANE_* env > built-in.
-
-    Later rounds inherit from the previous run so one loop keeps one cap and reviewer.
-    """
-    model = os.environ.get("REVIEW_PANE_MODEL") or DEFAULT_MODEL
-    effort = os.environ.get("REVIEW_PANE_EFFORT") or DEFAULT_EFFORT
+    """The lead picks effort for the scope. Later rounds keep the same settings."""
+    config = json.loads(panes.CONFIG_PATH.read_text())
+    model, effort = panes.configured_model(config, AGENT)
     cap = os.environ.get("REVIEW_PANE_MAX_ROUNDS") or MAX_ROUNDS
     if args.prev_run_id:
         prev = load_meta(args.prev_run_id) or {}
@@ -162,6 +155,8 @@ def resolve_settings(args):
     effort = args.effort or effort
     if args.max_rounds is not None:
         cap = args.max_rounds
+    if not effort:
+        raise RuntimeError("choose --effort for the review scope: " + ", ".join(EFFORTS))
     if effort not in EFFORTS:
         raise RuntimeError(f"invalid effort {effort!r} — expected one of {', '.join(EFFORTS)}")
     try:
@@ -494,9 +489,8 @@ def build_parser():
     sp.add_argument("--cwd", default=None)
     # Continue a review loop: round = previous run's round + 1, capped at the loop's max rounds.
     sp.add_argument("--prev-run-id", default=None)
-    # None = inherit (see resolve_settings). --model takes `opus` or `provider/model`.
-    sp.add_argument("--model", default=None)
-    sp.add_argument("--effort", default=None, choices=EFFORTS)
+    sp.add_argument("--model", metavar="PROVIDER/MODEL", help="override agents.reviewer.model for this review")
+    sp.add_argument("--effort", choices=EFFORTS, help="choose for the review scope; later rounds inherit it")
     sp.add_argument("--max-rounds", type=int, default=None)
     sp.add_argument("--ratio", type=float, default=0.5)
     sp.add_argument("--direction", default="right", choices=["right", "down"])

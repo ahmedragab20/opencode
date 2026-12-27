@@ -10,10 +10,14 @@ permissions:
   - { action: question, resource: "*", effect: deny }
   - { action: subagent, resource: "*", effect: deny }
   - { action: browser, resource: "*", effect: deny }
+  - { action: penpot_*, resource: "*", effect: deny }
   - { action: shell, resource: "sudo *", effect: deny }
-  - { action: shell, resource: "git push*", effect: deny }
-  - { action: shell, resource: "git reset --hard*", effect: deny }
-  - { action: shell, resource: "git clean -f*", effect: deny }
+  - { action: shell, resource: "git *push *", effect: deny }
+  - { action: shell, resource: "git *reset *--hard*", effect: deny }
+  - { action: shell, resource: "git *clean *", effect: deny }
+  - { action: shell, resource: "rm -*", effect: deny }
+  - { action: shell, resource: "chmod *", effect: deny }
+  - { action: shell, resource: "chown *", effect: deny }
   - { action: shell, resource: "*worker-pane.py spawn*", effect: deny }
   - { action: shell, resource: "*review-pane.py spawn*", effect: deny }
   - { action: shell, resource: "*orchestrate.py*", effect: deny }

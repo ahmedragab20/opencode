@@ -13,7 +13,7 @@
     "scrollbar": false,
     "thinking": "show",
     "image_preview": false,
-    "verbosity": "low",
+    "verbosity": "medium",
     "tps": true,
     "new_location": "launch",
     "permissions": "autoaccept"
@@ -36,5 +36,8 @@
   },
   "leader": {
     "timeout": 2250
+  },
+  "attention": {
+    "notifications": true
   }
 }

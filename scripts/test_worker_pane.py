@@ -33,7 +33,8 @@ def load(name):
 
 wp = load("worker-pane")
 MODELS = [{"providerID": "google-ai-plan", "id": "gemini-4-neon", "variants": [{"id": "medium"}, {"id": "high"}]},
-          {"providerID": "openai", "id": "gpt-6.3-astra", "variants": [{"id": "high"}, {"id": "max"}]},
+          {"providerID": "openai", "id": "gpt-6.3-astra", "variants": [{"id": "high"}, {"id": "xhigh"}, {"id": "max"}]},
+          {"providerID": "other", "id": "selected", "variants": [{"id": "medium"}, {"id": "high"}]},
           {"providerID": "opencode", "id": "plain", "variants": []}]
 
 
@@ -54,6 +55,7 @@ class WorkerPane(unittest.TestCase):
                      ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init"]):
             subprocess.run(["git", "-C", self.repo, *args], check=True)
         self.sessions, self.prompts, self.interrupted, self.terminal, self.closed = [], [], [], [], set()
+        self.lead = None
         env = {"WORKER_PANE_HOME": str(Path(tmp.name) / "runs"), "OPENCODE_SESSION_ID": "ses_lead"}
         for patch in (mock.patch.dict(os.environ, env), mock.patch.object(wp.panes, "api", self.api),
                       mock.patch.object(wp.panes, "cli", self.cli),
@@ -63,7 +65,7 @@ class WorkerPane(unittest.TestCase):
         for name in ("WORKER_PANE_MODEL", "WORKER_PANE_EFFORT", "WORKER_PANE_MAX_ACTIVE"):
             os.environ.pop(name, None)
 
-    def api(self, method, path, body=None):
+    def api(self, method, path, body=None, timeout=None):
         if path.startswith("/api/model"):
             return MODELS
         if path == "/api/session":
@@ -71,6 +73,11 @@ class WorkerPane(unittest.TestCase):
             return {"id": f"ses_worker{len(self.sessions)}"}
         if path == "/api/session/active":
             return {f"ses_worker{len(self.sessions)}": {}}
+        if path == "/api/session/ses_lead" and method == "GET":
+            return {"model": self.lead}
+        if path.startswith("/api/session/") and method == "GET":
+            return {"tokens": {"input": 37, "output": 9, "reasoning": 4, "cache": {"read": 2, "write": 1}},
+                    "cost": 0.004, "title": "unrelated session detail"}
         session, action = path.split("/")[-2:]
         if action == "prompt":
             self.prompts.append((session, body["text"]))
@@ -111,6 +118,9 @@ class WorkerPane(unittest.TestCase):
         self.assertEqual((session, text), ("ses_lead", f"WORKER_DONE {run['run_id']} DONE. Run: python3 {wp.SCRIPT} "
                                                        f"pickup --run-id {run['run_id']}"))
         done = self.run_cmd("pickup", f"--run-id={run['run_id']}")
+        self.assertGreaterEqual(done["usage"].pop("seconds"), 0)
+        self.assertEqual(done["usage"], {"cost_usd": 0.004, "tokens": {"input": 37, "output": 9,
+                         "reasoning": 4, "cache_read": 2, "cache_write": 1}})
         self.assertEqual((done["check"]["passed"], done["changed_files"], done["closed_pane"]),
                          (False, ["app.txt"], "block:ses_worker1"))
         self.assertIn("+three", Path(done["diff"]).read_text())
@@ -124,6 +134,39 @@ class WorkerPane(unittest.TestCase):
         self.assertEqual(self.run_cmd("pickup", f"--run-id={run['run_id']}")["disposition"], "pending")
         self.run_cmd("pickup", f"--run-id={run['run_id']}", "--force")
         self.assertEqual(self.interrupted, ["ses_worker1"])
+
+    def test_switching_lead_between_pickup_and_retry(self):
+        run = self.spawn("--brief=x", "--check=test -f missing")
+        self.report(run["run_id"])
+        self.run_cmd("pickup", f"--run-id={run['run_id']}")
+        self.lead = {"providerID": "other", "id": "selected", "variant": "medium"}
+        self.spawn(f"--retry-of={run['run_id']}", "--reason=missing file")
+        self.assertEqual(self.sessions[-1]["model"], self.lead)
+        self.assertEqual(self.sessions[0]["model"]["id"], "gemini-4-neon")
+
+    def test_lead_pane_and_explicit_effort(self):
+        self.lead = {"providerID": "other", "id": "selected", "variant": "medium"}
+        self.spawn("--brief=x", "--check=test -f app.txt", "--model=lead")
+        self.spawn("--brief=y", "--check=test -f app.txt", "--model=lead", "--effort=high")
+        self.assertEqual([s["model"] for s in self.sessions], [self.lead, dict(self.lead, variant="high")])
+
+    def test_lead_tiers_follow_the_session_on_each_command(self):
+        def invocation():
+            orch = load("orchestrate").core
+            orch._WP = wp
+            return orch
+
+        self.lead = {"providerID": "other", "id": "selected", "variant": "medium"}
+        first = invocation()
+        self.assertEqual(first.route({"tier": 4}), ("other/selected", "high"))
+        self.assertEqual(first.route({"tier": 4, "bumps": 1}), ("other/selected", "high"))
+        self.assertEqual(first.route({"tier": 4, "effort": "max"}), ("other/selected", "max"))
+        self.assertEqual(first.route({"tier": 4, "model": "openai/gpt-6.3-astra"}), ("openai/gpt-6.3-astra", "xhigh"))
+        self.lead = {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "high"}
+        second = invocation()
+        self.assertEqual(second.route({"tier": 3, "bumps": 1}), ("openai/gpt-6.3-astra", "xhigh"))
+        self.assertEqual(second.route({"tier": 4, "bumps": 1}), ("openai/gpt-6.3-astra", "max"))
+        self.assertEqual(second.route({"tier": 2}), ("google-ai-plan/gemini-4-neon", "high"))
 
     def test_a_lead_the_user_closed_is_not_started_again(self):
         run = self.spawn("--brief=x", "--check=true")
@@ -147,6 +190,14 @@ class WorkerPane(unittest.TestCase):
         self.spawn("--brief=x", "--check=true")
         with mock.patch.dict(os.environ, {"OPENCODE_SESSION_ID": "ses_worker1"}):
             self.assertIn("workers do not spawn workers", self.spawn("--brief=x", "--check=true")["error"])
+            self.assertIn("workers do not spawn workers",
+                          self.spawn("--brief=x", "--check=true", "--orchestrated")["error"])
+
+    def test_standalone_panes_still_obey_their_own_limit(self):
+        with mock.patch.dict(os.environ, {"WORKER_PANE_MAX_ACTIVE": "1"}):
+            self.spawn("--brief=x", "--check=test -f app.txt")
+            self.assertIn("cap is 1", self.spawn("--brief=y", "--check=test -f app.txt")["error"])
+            self.assertEqual(len(self.sessions), 1)
 
     def test_orchestrate_finds_what_it_needs(self):
         orch = load("orchestrate").core
@@ -160,6 +211,30 @@ class WorkerPane(unittest.TestCase):
         run = self.spawn("--brief=x", "--check=true")
         with mock.patch.object(wp.panes, "api", lambda *a: {"ses_worker1": {}}):
             self.assertEqual(orch.worker_state(run["run_id"]), "working")
+
+    def test_model_override_reaches_worker_without_changing_defaults(self):
+        orch = load("orchestrate").core
+        (self.repo / "briefs").mkdir()
+        task = {"id": "a", "brief": "test", "check": "true", "paths": ["app.txt"], "effort": "medium"}
+        state = {"tasks": {}, "order": [], "run_dir": str(self.repo)}
+        for model, variant in (("google-ai-plan/gemini-4-neon", "medium"), ("openai/gpt-6.3-astra", "high")):
+            orch.apply_plan(state, {"goal_check": "true", "tasks": [dict(task, model=model, effort=variant)]})
+            routed, effort = orch.route(state["tasks"]["a"])
+            self.spawn("--brief=test", "--check=true", f"--model={routed}", f"--effort={effort}")
+            provider, name = model.split("/")
+            self.assertEqual(self.sessions[-1]["model"], {"providerID": provider, "id": name, "variant": variant})
+        self.assertEqual(orch.route({"tier": 2}), ("google-ai-plan/gemini-4-neon", "high"))
+        for invalid in ("bad model", "x/", "/y", "provider/../model", "p/m#high", "p/m;echo"):
+            with self.subTest(model=invalid), self.assertRaises(orch.Fail):
+                orch.apply_plan(state, {"tasks": [dict(task, model=invalid)]})
+
+    def test_unavailable_usage_does_not_block_pickup(self):
+        run = self.spawn("--brief=x", "--check=true")
+        self.report(run["run_id"])
+        with mock.patch.object(wp.panes, "api", side_effect=RuntimeError("unavailable")):
+            done = self.run_cmd("pickup", f"--run-id={run['run_id']}")
+        self.assertEqual(set(done["usage"]), {"seconds"})
+        self.assertTrue(done["check"]["passed"])
 
     def test_watch_reports_a_worker_that_stopped_without_a_report(self):
         orch = load("orchestrate")

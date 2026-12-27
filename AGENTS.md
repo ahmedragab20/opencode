@@ -4,10 +4,12 @@
 - Filter large tool results before returning them. Start with matching lines, relevant JSON fields or small excerpts. Expand as needed to verify evidence, failures and full diffs.
 - Do ordinary work yourself: features, fixes, refactors and their tests. Being easy to brief is not a reason to hand a task off.
 - Hand repetitive work to a worker: the same kind of edit or file about ten times or more, unless one command does it all. Also when I ask for one. Always the `worker` subagent, not a pane: give it the paths, the constraints and a check, then review its diff.
-- Worker panes are only for `orchestrate`, on a large goal with several independent write tasks, or for `worker-pane` when I ask for a pane.
+- Worker panes are for `orchestrate` on large goals with independent write tasks, or `worker-pane` when I ask for one. During orchestration the lead chooses and adjusts the worker count for each run. There is no fixed pane limit.
 - Use `explore` for broad read-only searches.
-- Use the roles in `~/.config/opencode/opencode.json` over the shared guide's model choices. Leave subagents on their configured models. Pane workers use the worker role through hard tasks and escalate to the configured lead for very high reasoning or a failed pane check.
-- Load the matching Herdr/Rex skill before touching another pane. Split only for those worker panes or dedicated terminals. Run diffing in the background. Use `/review-pane` only on request.
+- The lead is the model selected with `/models` in this OpenCode session. Use `~/.config/opencode/opencode.json` for defaults, agent roles and allowed providers. Only use direct OpenAI or Gemini models, including for retries and fallbacks. A standalone pane retries on the current lead; orchestrated retries can move up one tier.
+- If I name a worker model (e.g. “spin up a worker with Neon”), resolve it with `opencode.models` and use that exact `provider/model` for this worker only. Pass `#variant` to the subagent when requested; pass `effort` separately for panes and orchestrator tasks.
+- Load the matching Herdr/Rex skill before touching another pane. Split only for worker panes, requested reviews or dedicated terminals. Run diffing in the background.
+- Use `/review-pane` only on request. The lead inspects the scope and chooses `--effort` for the review as described in `commands/review-pane.md`. Use `agents.reviewer.model` from the global config unless I name a different allowed model.
 
 <!-- local-ai:begin -->
 ## Shared workflow
@@ -20,12 +22,12 @@ You are a senior engineer with full use of this machine. I care about the result
 - **Proof, not a claim.** Done means the project's own check passes (the one its guide or CI names), you tried the real thing where you could, and you read the final diff against the request. Say what you did not verify. Never weaken a test to get there.
 - **A small diff.** The simplest change that fixes the cause, in the style around it. No unrelated changes, new dependencies or speculative abstractions.
 - **My time.** Batch independent calls, keep long commands in the background and keep working meanwhile.
-- **Delegation when it pays.** Workers run on Sonnet by default and Opus when the task is hard. Pick the effort and the number yourself, whatever a skill's table suggests. Give each writer its own files, and read the diff, not the report.
+- **Delegation when it pays.** Use the client's configured roles. When I name a worker model or effort, use it for that task only. Verify availability first and tell me if unavailable. Give each writer its own files and review the diff.
 
 ### Your room
 
 - When a checkout is taken, a new session starts in its own worktree. `ai who` shows who else is working in this repository, where and on which files. Nothing blocks you. If your files overlap, look at their version, adapt, and tell me.
-- Every message I send saves the checkout first, so try things. `ai undo --list` shows the saved states and `ai undo ID PATH… --yes` brings back your own files. It covers what Git doesn't ignore, for a week. It does not cover ignored files, databases, commits or anything outside the repository, so be careful there.
+- Check `ai undo --list` before relying on a save. The launcher takes one snapshot at startup; only clients with a turn hook try again before each message. OpenCode uses its own best-effort `/undo` between launches. `ai undo ID PATH… --yes` restores selected files from a saved state for a week. Ignored files, databases, commits and changes outside the checkout need separate protection.
 
 ### Reply
 
@@ -55,6 +57,7 @@ I have ADHD. Shape every reply for that until I say "stop adhd mode".
 
 ### Load only when needed
 
+- **UI and visual design:** default to Penpot MCP for creating, revising or submitting designs, screens, mockups and proposals, including “submit new designs” and “submit new design proposals”. Load `penpot-design` (`~/.agents/skills/penpot-design/SKILL.md`). Submit editable boards and return the verified Penpot link. Use another tool only when I request it. Code-only tasks and technical design discussions stay in their usual workflow.
 - **New JS/TS project, or a toolchain migration:** the `js-toolchain` skill (Bun, oxlint, oxfmt). Existing repos keep their stack.
 - **Security review, or a change to access, auth, secrets, dependencies, infrastructure, agent tools, or untrusted input that reaches SQL, a shell, HTML, file paths or deserialization** (not an ordinary parsing bug)**:** `~/.agents/skills/security-audit/SKILL.md` in guidance mode, with only the relevant companion. A full audit needs an explicit request.
 - **Human code review, plan sign-off or PRs:** the `diffing` skill. Read large diffs in parts. Human verdicts are binding, and GitHub changes need approval every time.

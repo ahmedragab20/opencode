@@ -1,8 +1,7 @@
 ---
-description: Independent code reviewer for /review-pane runs. Read-only on the code; records a LGTM/BLOCKED verdict. Runs on Claude Opus via the Claude subscription.
+description: Independent code reviewer for /review-pane runs. Read-only on the code; records an LGTM/BLOCKED verdict.
 mode: primary
 hidden: true
-model: claude-agent/opus#max
 permissions:
   # Everything is allowed by default; a second allow-all here would undo the skill denials in opencode.json.
   # Unattended: nothing may park on an approval prompt, so .env reads are denied, not asked.
@@ -11,6 +10,7 @@ permissions:
   - { action: read, resource: "*.env.example", effect: allow }
   - { action: question, resource: "*", effect: deny }
   - { action: browser, resource: "*", effect: deny }
+  - { action: penpot_*, resource: "*", effect: deny }
   # Cannot edit the code under review; may only write into its own run dir.
   - { action: edit, resource: "*", effect: deny }
   - { action: edit, resource: "/Users/ahmedragab/.local/state/opencode/review-pane/**", effect: allow }

@@ -32,17 +32,21 @@ from panes import stop_pane_processes  # noqa: E402
 panes = load("opencode_panes", Path(SCRIPT).with_name("panes.py"))
 
 
-def require_model(ref, cwd):
-    """Refuse a model or effort the server doesn't offer: the worker would only fail after its pane opened.
-    A model without effort levels runs at its default."""
+def model_catalog(cwd):
     path = f"/api/model?location%5Bdirectory%5D={quote(cwd, safe='')}"
     for _ in range(10):
         models = {(m["providerID"], m["id"]): [v["id"] for v in m.get("variants") or []]
                   for m in panes.api("GET", path) or []}
         if models:
-            break
+            return models
         time.sleep(0.5)  # The list is empty while the server opens a folder for the first time.
-    else:
+    return {}
+
+
+def require_model(ref, cwd):
+    """Validate against the worker's location before opening its pane."""
+    models = model_catalog(cwd)
+    if not models:
         return
     efforts = models.get((ref["providerID"], ref["id"]))
     if efforts is None:
@@ -51,6 +55,26 @@ def require_model(ref, cwd):
         del ref["variant"]
     elif ref["variant"] not in efforts:
         raise RuntimeError(f"{ref['id']} has no effort {ref['variant']!r}, only {', '.join(efforts)}")
+
+
+def session_info(session):
+    if session:
+        try:
+            data = panes.api("GET", f"/api/session/{quote(session, safe='')}", timeout=5)
+            if isinstance(data, dict):
+                return data
+        except (RuntimeError, ValueError, OSError):
+            pass
+    return {}
+
+
+def lead_role():
+    """Read the model selected with /models in this session, including after a takeover."""
+    ref = session_info(os.environ.get("OPENCODE_SESSION_ID")).get("model")
+    if not isinstance(ref, dict) or not all(isinstance(ref.get(k), str) and ref[k] for k in ("providerID", "id")):
+        return default_lead
+    effort = ref.get("variant")
+    return f"{ref['providerID']}/{ref['id']}", effort if effort in panes.EFFORTS else "high"
 
 
 class OpenCode:
@@ -143,6 +167,20 @@ class OpenCode:
             return 1, "", str(e)
         return 0, "", ""
 
+    def usage(self, meta):
+        """Keep only the session's counters. Missing billing data cannot block pickup."""
+        data = session_info(meta.get("worker_session"))
+        result = {}
+        if isinstance(data.get("cost"), (int, float)):
+            result["cost_usd"] = data["cost"]
+        tokens = data.get("tokens")
+        if isinstance(tokens, dict):
+            values = {key: tokens.get(key) for key in ("input", "output", "reasoning")}
+            if isinstance(tokens.get("cache"), dict):
+                values.update({f"cache_{key}": tokens["cache"].get(key) for key in ("read", "write")})
+            result["tokens"] = {k: v for k, v in values.items() if isinstance(v, (int, float))}
+        return result
+
 
 def adopt(run_id):
     """Make a running worker report to this session instead of the one that started it."""
@@ -169,19 +207,24 @@ def close_run_pane(meta, pane, marker):
 
 def model_roles(path):
     config = json.loads(path.read_text())
+    return (panes.configured_model(config, AGENT, default_effort="high"),
+            panes.configured_model(config, default_effort="high"))
 
-    def role(ref):
-        model, _, effort = ref.partition("#")
-        return model, effort or "high"
 
-    return role(config["agents"]["worker"]["model"]), role(config["model"])
+def spawn(args):
+    if args.model == "lead":
+        args.model, selected_effort = lead_role()
+        args.effort = args.effort or selected_effort
+    return original_spawn(args)
 
 
 core.SCRIPT = SCRIPT
 core.TEMPLATE_PATH = os.path.join(os.path.dirname(SCRIPT), "worker-prompt.md")
-worker, escalation = model_roles(Path(SCRIPT).parent.parent / "opencode.json")
+worker, default_lead = model_roles(panes.CONFIG_PATH)
 core.DEFAULT_MODEL, core.DEFAULT_EFFORT = worker
-core.RETRY_MODEL, core.RETRY_EFFORT = escalation
+core.RETRY_MODEL, core.RETRY_EFFORT = default_lead
+core.retry_role = lead_role
+original_spawn, core.cmd_spawn = core.cmd_spawn, spawn
 core.BACKENDS = {OpenCode.name: OpenCode}
 core.detect_backend = OpenCode
 core.backend_for = lambda meta: OpenCode()
