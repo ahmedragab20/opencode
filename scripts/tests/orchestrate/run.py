@@ -2,7 +2,7 @@
 """Claude Code's own orchestrate tests, run against the opencode scripts in this folder's parent.
 
 The opencode server and rex are faked (bin/); git, worktrees, checks and both scripts are real.
-The tests are read from ~/.claude/scripts, and every text swapped below must still be there.
+The tests are read from the shared dotfiles scripts, and every text swapped below must still be there.
 
 Run: python3 run.py        (whole runs, then interrupted commands and limits; about a minute)
 """
@@ -15,7 +15,8 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-CLAUDE = (Path.home() / ".claude" / "scripts" / "orchestrate.py").resolve().parent
+SHARED = Path("dotfiles/ai/claude/scripts")
+CLAUDE = (Path.home() / SHARED).resolve()
 NEON, ASTRA = "google-ai-plan/gemini-4-neon", "openai/gpt-6.3-astra"
 SWAPS = {
     "e2e.py": [
@@ -51,7 +52,7 @@ def main():
         tmp = Path(tmp).resolve()
         home, scripts = tmp / "home", tmp / "scripts"
         # A home with Claude's scripts, the fake server where panes.py looks first, and two leads on screen.
-        for link, target in ((home / ".claude" / "scripts", CLAUDE),
+        for link, target in ((home / SHARED, CLAUDE),
                              (home / ".opencode" / "bin" / "opencode", HERE / "bin" / "opencode")):
             link.parent.mkdir(parents=True)
             link.symlink_to(target)

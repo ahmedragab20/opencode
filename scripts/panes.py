@@ -5,7 +5,7 @@ whose environment belongs to whichever pane started it, so the lead's real pane
 comes from the pane-registry TUI plugin, keyed by $OPENCODE_SESSION_ID.
 Spawned sessions are created and prompted through the opencode server API and
 shown in a split herdr/Rex pane with `opencode --session <id>`. Wake-ups go back
-to the lead as a queued prompt on its session, not as typed keystrokes.
+to the lead through the same session API.
 """
 
 import json
@@ -119,9 +119,8 @@ def create_session(cwd, title, agent, model_ref):
     return data["id"]
 
 
-def prompt_session(session_id, text):
-    # Async: returns once queued. A busy session runs it after its current turn.
-    return api("POST", f"/api/session/{session_id}/prompt", {"text": text, "delivery": "queue"})
+def prompt_session(session_id, text, *, delivery="queue"):
+    return api("POST", f"/api/session/{session_id}/prompt", {"text": text, "delivery": delivery})
 
 
 def interrupt_session(session_id):

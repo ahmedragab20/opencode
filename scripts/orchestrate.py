@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""orchestrate (opencode): ~/.claude/scripts/orchestrate.py with opencode workers and models.
+"""orchestrate (opencode): the shared dotfiles orchestrator with OpenCode workers and models.
 
 Runs are kept in the same place as Claude's, so either lead sees that the other is working in a repository.
 
@@ -14,7 +14,7 @@ from functools import cache
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
-    "claude_orchestrate", Path.home() / ".claude" / "scripts" / "orchestrate.py")
+    "claude_orchestrate", Path.home() / "dotfiles/ai/claude/scripts/orchestrate.py")
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)
 

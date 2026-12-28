@@ -18,7 +18,7 @@ A worker in its own herdr or Rex pane: visible to the human, runs in parallel, w
    - For very high reasoning (subtle design, security, migrations, or mistakes the check could miss), use `--model=lead` to follow this session's `/models` selection. Pass `--effort` to override the selected effort. Say why in one line.
 4. **Spawn.** `wp spawn --brief-file=<path> --check='<command>' --name=<short-label>`, with `--cwd=…` for another folder.
    - Never two workers on the same files, and never from inside a worker session. More than two at once needs `--max-active=N`: raise it when the tasks are independent. For a larger split, `orchestrate` gives each worker its own worktree.
-5. **Keep working** on files the worker doesn't touch, or end your turn. Name the pane in one line. Never wait or poll: the worker's message is queued until your turn ends.
+5. **Keep working** on files the worker doesn't touch, or end your turn. Name the pane in one line. Never wait or poll: `WORKER_DONE` can arrive during your turn or wake you when idle.
 6. **Pick up** when `WORKER_DONE <run-id> <DONE|BLOCKED>` arrives: `wp pickup --run-id=<id>`, in the background when the check is slow. It closes the pane, stops what the worker left running, runs the check, and returns `check`, `changed_files`, the `diff` file and the worker's report.
 7. **Review.** Read the diff file: it holds only what changed since the spawn, even in a tree that already had uncommitted edits. Files outside the brief are a finding.
    - Small defect → fix it yourself and rerun the check.

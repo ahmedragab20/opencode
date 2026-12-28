@@ -9,13 +9,14 @@
         { "action": "studio_*", "resource": "*", "effect": "ask" }
       ]
     },
-    "general": { "model": "openai/gpt-6.3-astra" },
+    "explore": { "model": "opencode-go/deepseek-v4.1-flash#max" },
+    "swarm": { "model": "opencode-go/deepseek-v4.1-flash#max" },
+    "worker": { "model": "google-ai-plan/gemini-helium#high" },
     "reviewer": { "model": "openai/gpt-6.3-astra" },
+    "general": { "model": "openai/gpt-6.3-astra" },
     "compaction": {},
     "summary": { "model": "openai/gpt-6.3-astra" },
-    "title": { "model": "openai/gpt-6.3-astra" },
-    "worker": { "model": "google-ai-plan/gemini-helium#high" },
-    "explore": { "model": "openai/gpt-6-luna#medium" }
+    "title": { "model": "openai/gpt-6.3-astra" }
   },
   "providers": {
     "openai": {
@@ -32,6 +33,7 @@
     { "action": "provider.use", "resource": "*", "effect": "deny" },
     { "action": "provider.use", "resource": "openai", "effect": "allow" },
     { "action": "provider.use", "resource": "google-ai-plan", "effect": "allow" },
+    { "action": "provider.use", "resource": "opencode-go", "effect": "allow" },
     { "action": "tool.use", "resource": "shell:sudo *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:git *push *--force*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:git *push *-f *", "effect": "deny" },

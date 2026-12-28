@@ -80,7 +80,7 @@ class WorkerPane(unittest.TestCase):
                     "cost": 0.004, "title": "unrelated session detail"}
         session, action = path.split("/")[-2:]
         if action == "prompt":
-            self.prompts.append((session, body["text"]))
+            self.prompts.append((session, body))
         elif action == "interrupt":
             self.interrupted.append(session)
 
@@ -104,19 +104,34 @@ class WorkerPane(unittest.TestCase):
         nonce = wp.load_meta(run_id)["nonce"]
         return self.run_cmd("report", f"--run-id={run_id}", f"--nonce={nonce}", f"--status={status}", "--summary=s")
 
+    def test_orchestrated_reports_reach_a_busy_lead(self):
+        hint = f"python3 orchestrate.py review --run-id {{run_id}} --cwd {self.repo}"
+        runs = [self.spawn("--brief=x", "--orchestrated", f"--pickup-hint={hint}")["run_id"] for _ in range(3)]
+        self.assertEqual([body["delivery"] for _, body in self.prompts], ["queue"] * 3)
+        self.prompts.clear()
+
+        expected = []
+        for run, status in zip(runs, ("DONE", "BLOCKED", "DONE")):
+            self.assertTrue(self.report(run, status)["notified"])
+            expected.append(("ses_lead", f"WORKER_DONE {run} {status}. Run: {hint.format(run_id=run)}"))
+        # Only steer reaches the lead during its current turn.
+        self.assertEqual([body["delivery"] for _, body in self.prompts], ["steer"] * 3)
+        self.assertEqual([(session, body["text"]) for session, body in self.prompts], expected)
+
     def test_failed_check_is_retried_on_the_hard_model(self):
         run = self.spawn("--brief=Say two", "--check=grep -q two app.txt")
         self.assertEqual(self.sessions[0]["model"],
                          {"providerID": "google-ai-plan", "id": "gemini-4-neon", "variant": "high"})
         session, prompt = self.prompts.pop()
         self.assertEqual(session, "ses_worker1")
-        self.assertIn(f"{wp.SCRIPT} report --run-id {run['run_id']}", prompt)
+        self.assertIn(f"{wp.SCRIPT} report --run-id {run['run_id']}", prompt["text"])
 
         (self.repo / "app.txt").write_text("three\n")
         self.assertTrue(self.report(run["run_id"])["notified"])
-        session, text = self.prompts.pop()
-        self.assertEqual((session, text), ("ses_lead", f"WORKER_DONE {run['run_id']} DONE. Run: python3 {wp.SCRIPT} "
-                                                       f"pickup --run-id {run['run_id']}"))
+        session, body = self.prompts.pop()
+        self.assertEqual(body["delivery"], "steer")
+        self.assertEqual((session, body["text"]), ("ses_lead", f"WORKER_DONE {run['run_id']} DONE. Run: python3 "
+                                                  f"{wp.SCRIPT} pickup --run-id {run['run_id']}"))
         done = self.run_cmd("pickup", f"--run-id={run['run_id']}")
         self.assertGreaterEqual(done["usage"].pop("seconds"), 0)
         self.assertEqual(done["usage"], {"cost_usd": 0.004, "tokens": {"input": 37, "output": 9,

@@ -2,11 +2,12 @@
 
 - Batch independent calls together and shell reads in one `shell` call. Use `background: true` for long commands; continue or end the turn.
 - Filter large tool results before returning them. Start with matching lines, relevant JSON fields or small excerpts. Expand as needed to verify evidence, failures and full diffs.
-- Do ordinary work yourself: features, fixes, refactors and their tests. Being easy to brief is not a reason to hand a task off.
-- Hand repetitive work to a worker: the same kind of edit or file about ten times or more, unless one command does it all. Also when I ask for one. Always the `worker` subagent, not a pane: give it the paths, the constraints and a check, then review its diff.
+- The lead owns design, integration and final verification. Do small tasks yourself. Otherwise choose the roles and count based on the work.
+- When I ask for a swarm, use `swarm` subagents. Split independent questions or coding tasks across them in parallel. Keep the current lead to reconcile evidence and review results. If unavailable, tell me before substituting.
+- Use `explore` for broad read-only searches. Choose `swarm` for deeper research, niche investigations, competing hypotheses or independent checks. Keep both roles at their configured effort, including on retries. If unavailable, report it before changing effort.
+- For coding, `worker` is the default for requested workers and repetitive edits (about ten or more unless one command suffices). Use `swarm` as a second worker for isolated fixes, tests or small features, alone or alongside `worker`. Give each writer disjoint paths, constraints and a check. Read each diff and rerun the checks.
 - Worker panes are for `orchestrate` on large goals with independent write tasks, or `worker-pane` when I ask for one. During orchestration the lead chooses and adjusts the worker count for each run. There is no fixed pane limit.
-- Use `explore` for broad read-only searches.
-- The lead is the model selected with `/models` in this OpenCode session. Use `~/.config/opencode/opencode.json` for defaults, agent roles and allowed providers. Only use direct OpenAI or Gemini models, including for retries and fallbacks. A standalone pane retries on the current lead; orchestrated retries can move up one tier.
+- The lead follows `/models`. Use `~/.config/opencode/opencode.json` for role models and allowed providers, including retries and fallbacks. A standalone pane retries on the current lead; orchestrated retries can move up one tier.
 - If I name a worker model (e.g. “spin up a worker with Neon”), resolve it with `opencode.models` and use that exact `provider/model` for this worker only. Pass `#variant` to the subagent when requested; pass `effort` separately for panes and orchestrator tasks.
 - Load the matching Herdr/Rex skill before touching another pane. Split only for worker panes, requested reviews or dedicated terminals. Run diffing in the background.
 - Use `/review-pane` only on request. The lead inspects the scope and chooses `--effort` for the review as described in `commands/review-pane.md`. Use `agents.reviewer.model` from the global config unless I name a different allowed model.

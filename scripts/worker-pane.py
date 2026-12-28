@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """worker-pane (opencode): Claude Code's worker-pane with opencode sessions as the workers.
 
-Briefs, acceptance checks, diffs and retries are ~/.claude/scripts/worker-pane.py, so both leads
+Briefs, acceptance checks, diffs and retries are shared through the dotfiles scripts, so both leads
 work the same way. This file sets the models and the backend that talks to the opencode server.
 
 Invoke as: python3 /Users/ahmedragab/.config/opencode/scripts/worker-pane.py <subcommand>
@@ -27,7 +27,7 @@ def load(name, path):
 
 
 # Loading it also puts Claude's own `panes` in sys.modules, so this folder's gets another name.
-core = load("claude_worker_pane", Path.home() / ".claude" / "scripts" / "worker-pane.py")
+core = load("claude_worker_pane", Path.home() / "dotfiles/ai/claude/scripts/worker-pane.py")
 from panes import stop_pane_processes  # noqa: E402
 panes = load("opencode_panes", Path(SCRIPT).with_name("panes.py"))
 
@@ -162,7 +162,8 @@ class OpenCode:
             # A prompt would restart a lead the user closed, out of sight and maybe beside its replacement.
             if not self.lead_is_open(meta):
                 return 1, "", "the lead's pane is gone"
-            panes.prompt_session(meta["coordinator_session"], text)
+            # Queue waits for the lead's turn to end, even when it's working on this run.
+            panes.prompt_session(meta["coordinator_session"], text, delivery="steer")
         except RuntimeError as e:
             return 1, "", str(e)
         return 0, "", ""

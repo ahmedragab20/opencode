@@ -7,17 +7,20 @@ session. Standalone retries, `worker-pane.py spawn --model=lead`, orchestration
 tier 4 and the final escalation follow it on their next launch. Existing
 workers and independent reviews keep their own models.
 
-The global `provider.use` policies allow only OpenAI (`openai`) and Gemini
-(`google-ai-plan`). Other providers stay unavailable even with saved accounts.
+The global `provider.use` policies allow OpenAI (`openai`), Gemini
+(`google-ai-plan`) and OpenCode Go (`opencode-go`).
+Other providers stay unavailable even with saved accounts.
 This also applies to models used by tools, including image and video generation.
 
-Global defaults live in `opencode.json`:
+Change role models in `opencode.json` under `agents.<role>.model`.
+Use `provider/model` with an optional `#effort`. Agent files hold instructions and permissions.
 
 - `model`: default for new sessions and fallback when the session model is unavailable. Build and Plan follow the session.
 - `agents.general`, `agents.compaction`, `agents.summary`, `agents.title`: separate built-in roles.
 - `agents.reviewer.model`: independent reviews. Leave off `#effort` so the lead chooses it for the scope.
 - `agents.worker.model`: worker subagents, worker panes and tiers 1–3.
 - `agents.explore.model`: read-only searches.
+- `agents.swarm.model`: swarm members and the secondary coding worker. Ask for a swarm to use this role in parallel. Otherwise the lead chooses when to use it.
 
 Standalone lead panes use the session's effort when supported, otherwise `high`.
 Tier 1 requests `medium`, tiers 3–4 `xhigh`, and the final escalation `max`.
