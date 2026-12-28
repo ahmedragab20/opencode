@@ -19,6 +19,23 @@
     "title": { "model": "openai/gpt-6.3-astra" }
   },
   "providers": {
+    "claude-agent": {
+      "models": {
+        "fable": { "disabled": true },
+        "haiku": { "disabled": true },
+        "claude-opus-5-5": { "disabled": true },
+        "claude-sonnet-5-5": { "disabled": true },
+        "claude-fable-5-1": { "disabled": true },
+        "claude-haiku-4-5-20251001": { "disabled": true },
+        "claude-sonnet-5": { "disabled": true },
+        "claude-opus-5": { "disabled": true },
+        "claude-fable-5": { "disabled": true },
+        "claude-opus-4-8": { "disabled": true },
+        "claude-opus-4-7": { "disabled": true },
+        "claude-opus-4-6": { "disabled": true },
+        "claude-sonnet-4-6": { "disabled": true }
+      }
+    },
     "openai": {
       "settings": {
         "compaction": { "type": "native" }
