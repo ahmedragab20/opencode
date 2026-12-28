@@ -25,7 +25,7 @@ import panes  # noqa: E402
 SCRIPT = os.path.abspath(__file__)
 TEMPLATE_PATH = os.path.join(os.path.dirname(SCRIPT), "reviewer-prompt.md")
 AGENT = "reviewer"
-MAX_ROUNDS = 8
+MAX_ROUNDS = 16
 EFFORTS = panes.EFFORTS
 # A BLOCKED run is kept this long so the next round can chain from it with --prev-run-id.
 BLOCKED_TTL = timedelta(days=3)
@@ -45,14 +45,21 @@ atomic_write = panes.atomic_write
 save_json = panes.save_json
 
 
+class RunBusy(RuntimeError):
+    pass
+
+
 @contextlib.contextmanager
-def file_lock(path):
+def file_lock(path, *, blocking=True):
     f = open(path, "a+")
     try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise RunBusy("review launch or update in progress; retry cleanup later")
         yield f
     finally:
-        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        # A surviving split or prompt client must retain the inherited lock.
         f.close()
 
 
@@ -80,29 +87,67 @@ def resolve_run_id(arg):
     if not root.exists():
         raise RuntimeError("no pending run found")
     candidates = [d.name for d in root.iterdir()
-                  if d.is_dir() and (d / "meta.json").exists() and not (d / "verdict.json").exists()]
+                  if d.is_dir() and not (d / "verdict.json").exists()
+                  and (load_meta(d.name) or {}).get("state") in ("spawning", "reviewing")]
     if not candidates:
         raise RuntimeError("no pending run found")
     return sorted(candidates)[-1]
 
 
-def close_reviewer(meta, run_dir):
+def close_reviewer(meta, run_dir, *, confirmed=False):
+    with file_lock(Path(run_dir) / ".verdict.lock", blocking=False):
+        meta.update(load_meta(meta["run_id"]))
+        if confirmed and not meta.get("unresolved_split"):
+            raise RuntimeError("manual confirmation requires an unresolved split")
+        return close_reviewer_locked(meta, run_dir, confirmed=confirmed)
+
+
+def close_reviewer_locked(meta, run_dir, *, confirmed):
     closed, skipped = [], []
-    # A reviewer closed before it recorded is still running server-side: stop it.
-    if meta.get("reviewer_session") and load_verdict(meta["run_id"]) is None:
-        append_event(run_dir, "session_interrupted", ok=panes.interrupt_session(meta["reviewer_session"]))
-    pane = meta.get("reviewer_pane")
-    if not pane:
+    if meta["state"] == "closed":
         return closed, skipped
-    meta["state"] = "closed"
+    session = meta.get("reviewer_session")
+    if session and not meta.get("session_stopped") and (meta.get("interrupt_pending") or not load_verdict(meta["run_id"])):
+        stopped = False
+        try:
+            if panes.interrupt_session(session):
+                active = panes.api("GET", "/api/session/active")
+                stopped = isinstance(active, dict) and session not in active
+        except (RuntimeError, OSError, ValueError):
+            pass
+        meta.update(session_stopped=stopped, interrupt_pending=not stopped)
+        append_event(run_dir, "session_interrupted", ok=stopped)
+        if not stopped:
+            skipped.append({"session": session, "error": "cannot confirm reviewer stopped"})
+    receipt = Path(run_dir) / "split.json"
+    if meta.get("unresolved_split") and receipt.exists():
+        try:
+            pane = panes.split_id(panes.backend_for_env(meta["pane_env"]),
+                                  receipt.read_text(errors="replace"), meta["coordinator_pane"])
+        except panes.UnclosedSplit:
+            pass
+        else:
+            meta.update(reviewer_pane=pane, unresolved_split=False)
+    pane = meta.get("reviewer_pane")
+    if meta.get("unresolved_split"):
+        if confirmed:
+            meta.update(unresolved_split=False, manual_pane_cleanup=True)
+        else:
+            skipped.append({"error": "inspect the terminal and verify manual pane cleanup"})
+    if pane and not meta.get("pane_closed"):
+        if panes.live_coordinator(meta["pane_env"], pane):
+            done, err = None, "review pane now shows the coordinator"
+        else:
+            done, err = panes.close_session_pane(meta, pane)
+        if done:
+            meta["pane_closed"] = True
+            closed.append(pane)
+            append_event(run_dir, "pane_closed", pane=pane)
+        else:
+            skipped.append({"pane": pane, "error": err})
+            append_event(run_dir, "pane_close_failed", pane=pane, error=err)
+    meta["state"] = "cleanup-pending" if skipped else "closed"
     save_json(Path(run_dir) / "meta.json", meta)
-    done, err = panes.close_session_pane(meta, pane)
-    if done:
-        closed.append(pane)
-        append_event(run_dir, "pane_closed", pane=pane)
-    else:
-        skipped.append({"pane": pane, "error": err})
-        append_event(run_dir, "pane_close_failed", pane=pane, error=err)
     return closed, skipped
 
 
@@ -121,7 +166,7 @@ def make_run_id():
     return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
 
 
-def expand_template(run_id, nonce, run_dir, scope, task, cwd):
+def expand_template(run_id, nonce, run_dir, scope, task, cwd, swarm_model):
     with open(TEMPLATE_PATH) as f:
         text = f.read()
     values = {
@@ -132,9 +177,14 @@ def expand_template(run_id, nonce, run_dir, scope, task, cwd):
         "SCRIPT": SCRIPT,
         "SCOPE_LABEL": scope or "(uncommitted changes: index, working tree, and untracked files)",
         "DIFF_CMD": f"git -C {cwd} diff {scope}" if scope else f"git -C {cwd} diff HEAD",
-        "UNTRACKED": "" if scope else (f"Untracked files are part of the change too: list them with "
-                                       f"`git -C {cwd} status --porcelain` and read them in full."),
+        "UNTRACKED": "" if scope else ("Untracked files are part of the change too: list them with "
+                                       "`git status --porcelain` and read them in full."),
         "TASK": f"- Extra instructions: {task}\n" if task else "",
+        "SWARM": ("You are the review lead. After reading the diff, decide the investigator count and "
+                  f"assignments for this round. Use `review-swarm` with `model={swarm_model}` for each investigation. "
+                  "Verify availability and the variant before dispatch. If unavailable, review "
+                  "directly and report the limitation." if swarm_model else
+                  "No swarm model configured. Review directly without delegation."),
     }
     for key, val in values.items():
         text = text.replace("{{" + key + "}}", val)
@@ -145,12 +195,14 @@ def resolve_settings(args):
     """The lead picks effort for the scope. Later rounds keep the same settings."""
     config = json.loads(panes.CONFIG_PATH.read_text())
     model, effort = panes.configured_model(config, AGENT)
+    swarm_model = config.get("agents", {}).get("swarm", {}).get("model")
     cap = os.environ.get("REVIEW_PANE_MAX_ROUNDS") or MAX_ROUNDS
     if args.prev_run_id:
         prev = load_meta(args.prev_run_id) or {}
         model = prev.get("model") or model
         effort = prev.get("effort") or effort
         cap = prev.get("max_rounds") or cap
+        swarm_model = prev.get("swarm_model") or swarm_model
     model = args.model or model
     effort = args.effort or effort
     if args.max_rounds is not None:
@@ -165,7 +217,10 @@ def resolve_settings(args):
         raise RuntimeError(f"invalid max rounds {cap!r} — expected a positive integer")
     if cap < 1:
         raise RuntimeError(f"invalid max rounds {cap} — expected a positive integer")
-    return model, effort, cap
+    swarm_model = args.swarm_model or swarm_model
+    if swarm_model:
+        swarm_model = panes.model_label(panes.parse_model(swarm_model, None))
+    return model, effort, cap, swarm_model
 
 
 def next_round(prev_run_id, max_rounds):
@@ -191,7 +246,7 @@ def cmd_spawn(args):
     backend = panes.backend_for_env(env)
 
     cwd = args.cwd or git_toplevel(os.getcwd())
-    model, effort, max_rounds = resolve_settings(args)
+    model, effort, max_rounds, swarm_model = resolve_settings(args)
     model_ref = panes.parse_model(model, effort)
     rnd = next_round(args.prev_run_id, max_rounds)
 
@@ -220,39 +275,13 @@ def cmd_spawn(args):
         "effort": effort,
         "round": rnd,
         "max_rounds": max_rounds,
+        "swarm_model": swarm_model,
         "prev_run_id": args.prev_run_id,
         "created_at": now_iso(),
         "state": "spawning",
     }
-    save_json(rd / "meta.json", meta)
-
-    prompt_file = rd / "reviewer-prompt.expanded.md"
-    atomic_write(prompt_file, expand_template(run_id, nonce, rd, args.scope, args.task, cwd))
-
-    try:
-        # The session exists server-side before the pane opens; the pane only shows it.
-        meta["reviewer_session"] = panes.create_session(
-            cwd, f"review:{run_id} (round {rnd}/{max_rounds})", AGENT, model_ref)
-        append_event(rd, "session_created", session=meta["reviewer_session"])
-        meta["reviewer_pane"] = panes.open_session_pane(
-            backend, f"review:{run_id}", cwd, args.direction, args.ratio, meta["reviewer_session"])
-        append_event(rd, "pane_split", pane_id=meta["reviewer_pane"])
-        save_json(rd / "meta.json", meta)
-        panes.prompt_session(meta["reviewer_session"], prompt_file.read_text())
-        append_event(rd, "prompt_sent")
-    except (RuntimeError, ValueError, KeyError) as e:
-        meta["state"] = "failed"
-        save_json(rd / "meta.json", meta)
-        append_event(rd, "spawn_failed", error=str(e))
-        if meta["reviewer_session"]:
-            panes.interrupt_session(meta["reviewer_session"])
-        if meta["reviewer_pane"]:
-            panes.close_session_pane(meta, meta["reviewer_pane"])
-        raise
-
-    meta["state"] = "reviewing"
-    save_json(rd / "meta.json", meta)
-    append_event(rd, "state_reviewing")
+    with file_lock(rd / ".verdict.lock") as lock:
+        launch_reviewer(args, meta, rd, backend, model_ref, lock.fileno())
 
     print(json.dumps({
         "run_id": run_id,
@@ -262,6 +291,7 @@ def cmd_spawn(args):
         "reviewer_session": meta["reviewer_session"],
         "scope": args.scope,
         "model": panes.model_label(model_ref),
+        "swarm_model": swarm_model,
         "round": rnd,
         "max_rounds": max_rounds,
         "next": (
@@ -273,30 +303,72 @@ def cmd_spawn(args):
     auto_prune()
 
 
+def launch_reviewer(args, meta, rd, backend, model_ref, fd):
+    run_id, cwd = meta["run_id"], meta["cwd"]
+    save_json(rd / "meta.json", meta)
+
+    prompt_file = rd / "reviewer-prompt.expanded.md"
+    atomic_write(prompt_file, expand_template(run_id, meta["nonce"], rd, args.scope, args.task, cwd, meta["swarm_model"]))
+
+    try:
+        # The session exists server-side before the pane opens; the pane only shows it.
+        meta["reviewer_session"] = panes.create_session(
+            cwd, f"review:{run_id} (round {meta['round']}/{meta['max_rounds']})", AGENT, model_ref)
+        backend.split_output = (rd / "split.json", fd)
+        meta["unresolved_split"] = True
+        save_json(rd / "meta.json", meta)
+        append_event(rd, "session_created", session=meta["reviewer_session"])
+        meta["reviewer_pane"] = panes.open_session_pane(
+            backend, f"review:{run_id}", cwd, args.direction, args.ratio, meta["reviewer_session"])
+        meta["unresolved_split"] = False
+        append_event(rd, "pane_split", pane_id=meta["reviewer_pane"])
+        save_json(rd / "meta.json", meta)
+        panes.prompt_session(meta["reviewer_session"], prompt_file.read_text(), pass_fds=(fd,))
+        append_event(rd, "prompt_sent")
+    except (RuntimeError, ValueError, KeyError, OSError) as e:
+        meta["state"] = "failed"
+        if meta.get("unresolved_split") and not (rd / "split.json").exists():
+            meta["unresolved_split"] = False
+        if isinstance(e, panes.UnclosedSplit):
+            meta["reviewer_pane"] = e.pane_id
+            meta["unresolved_split"] = not e.pane_id
+            meta["state"] = "cleanup-pending"
+        save_json(rd / "meta.json", meta)
+        append_event(rd, "spawn_failed", error=str(e))
+        if isinstance(e, panes.UnclosedSplit):
+            if meta["reviewer_session"]:
+                panes.interrupt_session(meta["reviewer_session"])
+            hint = cleanup_hint(meta)
+            raise RuntimeError(f"{e}; {hint}") from e
+        _, skipped = close_reviewer_locked(meta, rd, confirmed=False)
+        if skipped:
+            raise RuntimeError(f"{e}; retry finish --run-id {run_id} --force after reconnecting") from e
+        raise
+
+    meta["state"] = "reviewing"
+    save_json(rd / "meta.json", meta)
+    append_event(rd, "state_reviewing")
+
+
 def cmd_record_verdict(args):
     run_id = args.run_id
-    meta = load_meta(run_id)
-    if meta is None:
-        raise RuntimeError(f"unknown run: {run_id}")
-    if not hmac.compare_digest(args.nonce, meta["nonce"]):
-        raise RuntimeError("nonce mismatch")
-
     rd = run_dir_for(run_id)
     findings_path = rd / "findings.md"
-    if args.findings and os.path.exists(args.findings):
-        with open(args.findings) as f:
-            content = f.read()
-        if os.path.abspath(args.findings) != str(findings_path):
-            atomic_write(findings_path, content)
-
     verdict_path = rd / "verdict.json"
     already_recorded = False
     with file_lock(str(rd / ".verdict.lock")):
+        meta = load_meta(run_id)
+        if meta is None:
+            raise RuntimeError(f"unknown run: {run_id}")
+        if not hmac.compare_digest(args.nonce, meta["nonce"]):
+            raise RuntimeError("nonce mismatch")
         if verdict_path.exists():
             already_recorded = True
             with open(verdict_path) as f:
                 verdict = json.load(f)
         else:
+            if args.findings and os.path.exists(args.findings) and os.path.abspath(args.findings) != str(findings_path):
+                atomic_write(findings_path, Path(args.findings).read_text())
             verdict = {
                 "run_id": run_id,
                 "verdict": args.verdict,
@@ -306,8 +378,9 @@ def cmd_record_verdict(args):
             }
             save_json(verdict_path, verdict)
             append_event(rd, "verdict_recorded", verdict=args.verdict)
-            meta["state"] = "reviewed"
-            save_json(rd / "meta.json", meta)
+            if meta["state"] in ("reviewing", "spawning"):
+                meta["state"] = "reviewed"
+                save_json(rd / "meta.json", meta)
 
     notified = False
     try:
@@ -342,7 +415,17 @@ def _done(meta, rd, verdict):
     }
 
 
+def cleanup_hint(meta):
+    command = f"finish --run-id {meta['run_id']} --force"
+    if meta.get("unresolved_split"):
+        return f"only after verifying manual pane cleanup, run {command} --confirm-pane-closed"
+    return f"retry {command} after reconnecting"
+
+
 def _park(meta):
+    if meta["state"] in ("failed", "closed", "cleanup-pending"):
+        return {"disposition": meta["state"], "run_id": meta["run_id"],
+                "hint": cleanup_hint(meta) if meta["state"] == "cleanup-pending" else "no review pending"}
     return {
         "disposition": "park",
         "run_id": meta["run_id"],
@@ -351,18 +434,32 @@ def _park(meta):
     }
 
 
+def return_verdict(meta, verdict):
+    rd = run_dir_for(meta["run_id"])
+    print(json.dumps(_done(meta, rd, verdict)), flush=True)
+    if verdict["verdict"] == "LGTM":
+        (rd / "collected").touch()
+
+
 def cmd_wait(args):
     run_id = resolve_run_id(args.run_id)
     meta = load_meta(run_id)
     if meta is None:
         raise RuntimeError(f"unknown run: {run_id}")
-    verdict = load_verdict(run_id)
-    if verdict is None and args.timeout_ms > 0:
-        deadline = time.monotonic() + args.timeout_ms / 1000
-        while verdict is None and time.monotonic() < deadline:
-            time.sleep(1.0)
-            verdict = load_verdict(run_id)
-    print(json.dumps(_done(meta, run_dir_for(run_id), verdict) if verdict else _park(meta)))
+    deadline = time.monotonic() + args.timeout_ms / 1000
+    while True:
+        verdict = load_verdict(run_id)
+        if verdict:
+            try:
+                return return_verdict(meta, verdict)
+            except RunBusy:
+                if time.monotonic() >= deadline:
+                    raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(json.dumps(_park(load_meta(run_id))))
+            return
+        time.sleep(min(0.05 if verdict else 1.0, remaining))
 
 
 def cmd_pickup(args):
@@ -374,7 +471,7 @@ def cmd_pickup(args):
     if verdict is None:
         print(json.dumps(_park(meta)))
         return
-    print(json.dumps(_done(meta, run_dir_for(run_id), verdict)))
+    return_verdict(meta, verdict)
     # Output is already returned, so a just-closed LGTM run can go now.
     auto_prune()
 
@@ -385,8 +482,13 @@ def cmd_finish(args):
         raise RuntimeError(f"unknown run: {args.run_id}")
     if load_verdict(args.run_id) is None and not args.force:
         raise RuntimeError(f"no verdict recorded for {args.run_id} (use --force to close anyway)")
-    closed, skipped = close_reviewer(meta, run_dir_for(args.run_id))
-    print(json.dumps({"closed": closed, "skipped": skipped}))
+    if args.confirm_pane_closed and (not args.force or not meta.get("unresolved_split")):
+        raise RuntimeError("manual confirmation requires --force and an unresolved split without a pane ID")
+    closed, skipped = close_reviewer(meta, run_dir_for(args.run_id), confirmed=args.confirm_pane_closed)
+    result = {"closed": closed, "skipped": skipped, "run_id": args.run_id}
+    if skipped:
+        result["hint"] = cleanup_hint(meta)
+    print(json.dumps(result))
 
 
 def prune_reason(run_dir, now):
@@ -398,13 +500,13 @@ def prune_reason(run_dir, now):
     try:
         meta = load_meta(run_dir.name)
         verdict = load_verdict(run_dir.name)
-        if meta is None:
+        if meta is None or meta.get("state") == "cleanup-pending":
             return None
         if verdict is None:
-            if meta.get("state") == "failed" and now - datetime.fromisoformat(meta["created_at"]) >= BLOCKED_TTL:
+            if meta.get("state") in ("failed", "closed") and now - datetime.fromisoformat(meta["created_at"]) >= BLOCKED_TTL:
                 return "failed-expired"
             return None
-        if verdict["verdict"] == "LGTM" and meta.get("state") == "closed":
+        if verdict["verdict"] == "LGTM" and meta.get("state") == "closed" and (run_dir / "collected").exists():
             return "lgtm"
         if verdict["verdict"] == "BLOCKED" and now - datetime.fromisoformat(verdict["recorded_at"]) >= BLOCKED_TTL:
             return "blocked-expired"
@@ -423,12 +525,18 @@ def prune_runs(dry_run=False):
         # Only real run dirs directly under root; never follow a symlink out of it.
         if d.is_symlink() or not d.is_dir():
             continue
-        reason = prune_reason(d, now)
-        if reason is None:
+        if prune_reason(d, now) is None:
             continue
-        if not dry_run:
-            shutil.rmtree(d)
-        removed.append({"run_id": d.name, "reason": reason})
+        try:
+            with file_lock(d / ".verdict.lock", blocking=False):
+                reason = prune_reason(d, now)
+                if reason is None:
+                    continue
+                if not dry_run:
+                    shutil.rmtree(d)
+                removed.append({"run_id": d.name, "reason": reason})
+        except (RunBusy, FileNotFoundError):
+            continue
     return removed
 
 
@@ -490,6 +598,7 @@ def build_parser():
     # Continue a review loop: round = previous run's round + 1, capped at the loop's max rounds.
     sp.add_argument("--prev-run-id", default=None)
     sp.add_argument("--model", metavar="PROVIDER/MODEL", help="override agents.reviewer.model for this review")
+    sp.add_argument("--swarm-model", metavar="PROVIDER/MODEL#VARIANT", help="override agents.swarm.model for this review")
     sp.add_argument("--effort", choices=EFFORTS, help="choose for the review scope; later rounds inherit it")
     sp.add_argument("--max-rounds", type=int, default=None)
     sp.add_argument("--ratio", type=float, default=0.5)
@@ -517,6 +626,8 @@ def build_parser():
     fi = sub.add_parser("finish")
     fi.add_argument("--run-id", required=True)
     fi.add_argument("--force", action="store_true")
+    fi.add_argument("--confirm-pane-closed", action="store_true",
+                    help="acknowledge verified manual cleanup of an unidentified split")
     fi.set_defaults(func=cmd_finish)
 
     st = sub.add_parser("status")

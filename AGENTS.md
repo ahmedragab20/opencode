@@ -4,12 +4,12 @@
 - Filter large tool results before returning them. Start with matching lines, relevant JSON fields or small excerpts. Expand as needed to verify evidence, failures and full diffs.
 - The lead owns design, integration and final verification. Do small tasks yourself. Otherwise choose the roles and count based on the work.
 - When I ask for a swarm, use `swarm` subagents. Split independent questions or coding tasks across them in parallel. Keep the current lead to reconcile evidence and review results. If unavailable, tell me before substituting.
-- Use `explore` for broad read-only searches. Choose `swarm` for deeper research, niche investigations, competing hypotheses or independent checks. Keep both roles at their configured effort, including on retries. If unavailable, report it before changing effort.
+- Use `explore` for broad read-only searches. Choose `swarm` for deeper research, niche investigations, competing hypotheses or independent checks. Keep the configured effort on retries. For a model-only override of either role, use `max` if supported, otherwise `xhigh`. If neither is available, ask before going lower.
 - For coding, `worker` is the default for requested workers and repetitive edits (about ten or more unless one command suffices). Use `swarm` as a second worker for isolated fixes, tests or small features, alone or alongside `worker`. Give each writer disjoint paths, constraints and a check. Read each diff and rerun the checks.
 - Worker panes are for `orchestrate` on large goals with independent write tasks, or `worker-pane` when I ask for one. During orchestration the lead chooses and adjusts the worker count for each run. There is no fixed pane limit.
 - The lead follows `/models`. Use `~/.config/opencode/opencode.json` for role models and allowed providers, including retries and fallbacks. A standalone pane retries on the current lead; orchestrated retries can move up one tier.
-- If I name a worker model (e.g. “spin up a worker with Neon”), resolve it with `opencode.models` and use that exact `provider/model` for this worker only. Pass `#variant` to the subagent when requested; pass `effort` separately for panes and orchestrator tasks.
-- Load the matching Herdr/Rex skill before touching another pane. Split only for worker panes, requested reviews or dedicated terminals. Run diffing in the background.
+- Honor plain-language model or effort overrides for any delegated role. Resolve names with `opencode.models`, verify availability and apply only to the requested task and agents. “Swarm using Helium” covers every swarm member, including retries. Keep the lead and saved defaults unchanged. Pass `provider/model#variant` to subagents and separate model and effort to panes and orchestration. Report unsupported requests before substituting.
+- Load the matching Herdr/Rex skill before touching another pane. Split only for worker panes, requested reviews or dedicated terminals.
 - Use `/review-pane` only on request. The lead inspects the scope and chooses `--effort` for the review as described in `commands/review-pane.md`. Use `agents.reviewer.model` from the global config unless I name a different allowed model.
 
 <!-- local-ai:begin -->
@@ -61,7 +61,7 @@ I have ADHD. Shape every reply for that until I say "stop adhd mode".
 - **UI and visual design:** default to the local OpenDesign studio to create, revise or submit screens, mockups and proposals, including “submit new designs” and “submit new design proposals”. Load `local-studio` (`~/.agents/skills/local-studio/SKILL.md`). Submit editable HTML boards and return a checked local review link. Only the lead may share externally through Cloudflare, after an explicit share request for selected boards and reviewers. Respect explicit tool choices. Code-only tasks and technical design discussions stay in their usual workflow.
 - **New JS/TS project, or a toolchain migration:** the `js-toolchain` skill (Bun, oxlint, oxfmt). Existing repos keep their stack.
 - **Security review, or a change to access, auth, secrets, dependencies, infrastructure, agent tools, or untrusted input that reaches SQL, a shell, HTML, file paths or deserialization** (not an ordinary parsing bug)**:** `~/.agents/skills/security-audit/SKILL.md` in guidance mode, with only the relevant companion. A full audit needs an explicit request.
-- **Human code review, plan sign-off or PRs:** the `diffing` skill. Read large diffs in parts. Human verdicts are binding, and GitHub changes need approval every time.
+- **Human code review, plan sign-off or PRs:** read large diffs in parts with Git. Human verdicts are binding, and GitHub changes need approval every time.
 - **Resuming a project run:** its file in the project's `.agents/runs/`. Work in the checkout it names and keep it current.
 - **"What file is open?" or "this file":** run `~/.agents/skills/current-file/scripts/current-file` once in the checkout. If it's missing or ambiguous, ask.
 <!-- local-ai:end -->

@@ -3,7 +3,9 @@
 import fcntl
 import json
 import os
+import signal
 import sys
+from pathlib import Path
 
 path, a = os.environ["FAKE_REX_STATE"], sys.argv[1:]
 rc = 0
@@ -13,6 +15,18 @@ def opt(flag):
     return a[a.index(flag) + 1] if flag in a else None
 
 
+def pause_split(gate):
+    with open(gate) as barrier:
+        pending = Path(gate + ".tmp")
+        pending.write_text(str(os.getppid()))
+        pending.rename(gate + ".parent")
+        fcntl.flock(barrier, fcntl.LOCK_SH)
+
+
+if a[0] == "split" and (gate := os.environ.get("FAKE_SPLIT_GATE")):
+    pause_split(gate)
+    sys.exit(1)
+
 with open(path + ".lock", "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
@@ -20,23 +34,43 @@ with open(path + ".lock", "w") as lock:
     except (OSError, ValueError):
         st = {"n": 0, "panes": {}, "dead": [], "sent": [], "trust": False}
     if a[0] == "split":
+        if opt("-b") in st["dead"] or st["panes"].get(opt("-b"), {}).get("closed"):
+            sys.exit("anchor closed")
         st["n"] += 1
         pid = f"block:fake-{st['n']}"
         session = st["sessions"][a[-1]]
         session["pane"] = pid
         st["panes"][pid] = {"anchor": opt("-b"), "cwd": opt("-c"), "prompt": "", "closed": False,
                             "split": next(x for x in a if x.startswith("--split=")),
-                            "model": session["model"]["id"], "effort": session["model"]["variant"]}
-        print(json.dumps({"block_ids": [pid]}))
+                            "model": session["model"]["id"], "effort": session["model"].get("variant")}
     elif a[:2] == ["block", "call"]:
         pane = st["panes"].get(opt("-b"))
-        if opt("-b") in st["dead"] or (pane and pane["closed"]):
+        if opt("-b") == os.environ.get("FAKE_PROBE_ERROR"):
+            rc = 1
+        elif opt("-b") in st["dead"] or (pane and pane["closed"]):
             rc = 3
         else:
             print(json.dumps({"foreground": {"argv0": "/x/bin/opencode"}}))
+    elif a[:2] == ["block", "ls"]:
+        if os.environ.get("FAKE_PROBE_ERROR"):
+            rc = 1
+        else:
+            print("\n".join(p for p in ["block:lead", "block:lead2", *st["panes"]]
+                            if p not in st["dead"] and not st["panes"].get(p, {}).get("closed")))
     elif a[:2] == ["block", "close"] and a[-1] in st["panes"]:
-        st["panes"][a[-1]]["closed"] = True
+        if a[-1] == os.environ.get("FAKE_PROBE_ERROR"):
+            rc = 1
+        else:
+            st["panes"][a[-1]]["closed"] = True
     else:
         rc = 2
     json.dump(st, open(path, "w"), indent=1)
+if a[0] == "split":
+    if gate := os.environ.get("FAKE_CREATED_GATE"):
+        pause_split(gate)
+        if os.environ.get("FAKE_INTERRUPT_SPLIT"):
+            os.kill(os.getpid(), signal.SIGTERM)
+        if os.environ.get("FAKE_LOST_SPLIT"):
+            sys.exit(1)
+    print(json.dumps({} if os.environ.get("FAKE_MALFORMED_SPLIT") else {"block_ids": [pid]}))
 sys.exit(rc)

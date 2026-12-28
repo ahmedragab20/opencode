@@ -20,6 +20,13 @@ CLAUDE = (Path.home() / SHARED).resolve()
 NEON, ASTRA = "google-ai-plan/gemini-4-neon", "openai/gpt-6.3-astra"
 SWAPS = {
     "e2e.py": [
+        # Scenario E returns to the original lead after D simulated its death.
+        ('print("\\n== E: leftovers', 'rex_patch(lambda st: st["dead"].remove("block:lead"))\nprint("\\n== E: leftovers'),
+        # This shared scenario exercises a dead worker. Rex pane loss alone
+        # leaves an OpenCode session alive; simulate both events explicitly.
+        ('rex_patch(lambda st: st["panes"][d2_pane].update(closed=True))',
+         'rex_patch(lambda st: st["panes"][d2_pane].update(closed=True))\n'
+         'rex_patch(lambda st: next(v for v in st["sessions"].values() if v["pane"] == d2_pane).update(busy=False))'),
         ('"REX_BLOCK": "block:lead"', '"REX_BLOCK": "block:lead", "OPENCODE_SESSION_ID": "ses_lead"'),
         ('"REX_BLOCK": "block:lead2"', '"REX_BLOCK": "block:lead2", "OPENCODE_SESSION_ID": "ses_lead2"'),
         # The panes record a session's model without its provider.
@@ -30,6 +37,16 @@ SWAPS = {
     ],
     "test_orchestrate.py": [
         ("_spec.loader.exec_module(orch)", "_spec.loader.exec_module(orch)\norch = orch.core"),
+        # OpenCode creates the session before splitting. Exercise a definite
+        # rejection before any pane exists. Ambiguous exits are in adapter.py.
+        ("self.slow_rex(f'[ \"$1\" = split ] && [ -e {hold} ] && {{ touch {hold}.reached; sleep 1; exit 1; }}')\n"
+         '        self.cut_off("start", self.plan("cut", {"id": "t1"}), when=Path(f"{hold}.reached").exists)\n'
+         '        time.sleep(1.5)  # the orphaned worker-pane process sees its split fail',
+         'self.env["FAKE_REJECT_CREATE"] = str(hold)\n'
+         '        with orch.locked(hold):\n'
+         '            self.cut_off("start", self.plan("cut", {"id": "t1"}), when=Path(f"{hold}.reached").exists)'),
+        ("p.send_signal(signal.SIGKILL)\n        p.wait()",
+         "p.send_signal(signal.SIGKILL)\n        self.assertEqual(p.wait(), -signal.SIGKILL)"),
         # The slow step of a start is the prompt, not the terminal's capture.
         ("self.slow_rex(f'[ \"$1\" = capture ] && [ -e {slow} ] && {{ echo starting; exit 0; }}')",
          'self.env["FAKE_PROMPT_HOLD"] = str(slow)'),
@@ -74,13 +91,14 @@ def main():
         (orch_dir / "bin").symlink_to(HERE / "bin")
         (orch_dir / "e2e.py").write_text(adapt(CLAUDE / "tests" / "orchestrate" / "e2e.py"))
         (orch_dir / "test_orchestrate.py").write_text(adapt(CLAUDE / "tests" / "orchestrate" / "test_orchestrate.py"))
+        (orch_dir / "adapter.py").write_text((HERE / "adapter.py").read_text())
         (pane_dir / "harness.py").write_text(adapt(CLAUDE / "tests" / "pane_skills" / "harness.py"))
 
         drop = ("XDG_STATE_HOME", "OPENCODE_SESSION_ID", "FAKE_PROMPT_HOLD", "WORKER_PANE_MODEL", "WORKER_PANE_EFFORT")
         env = {**{k: v for k, v in os.environ.items() if k not in drop}, "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
         suites = {name: subprocess.Popen([sys.executable, str(orch_dir / name)], env=env, text=True,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                  for name in ("e2e.py", "test_orchestrate.py")}
+                  for name in ("e2e.py", "test_orchestrate.py", "adapter.py")}
         failed = False
         for name, proc in suites.items():
             out = proc.communicate()[0]

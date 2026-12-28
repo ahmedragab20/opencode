@@ -17,7 +17,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+ORDERED_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+EFFORTS = ORDERED_EFFORTS + ["none", "thinking"]
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "opencode.json"
 
 
@@ -56,12 +57,12 @@ def opencode_bin():
     return str(pinned) if pinned.exists() else (shutil.which("opencode") or "opencode")
 
 
-def api(method, path, body=None, timeout=30):
+def api(method, path, body=None, timeout=30, *, pass_fds=()):
     args = [opencode_bin(), "api", method, path]
     if body is not None:
         args += ["-d", json.dumps(body)]
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, pass_fds=pass_fds)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"opencode api {method} {path} timed out")
     if proc.returncode != 0:
@@ -119,8 +120,9 @@ def create_session(cwd, title, agent, model_ref):
     return data["id"]
 
 
-def prompt_session(session_id, text, *, delivery="queue"):
-    return api("POST", f"/api/session/{session_id}/prompt", {"text": text, "delivery": delivery})
+def prompt_session(session_id, text, *, delivery="queue", pass_fds=()):
+    return api("POST", f"/api/session/{session_id}/prompt", {"text": text, "delivery": delivery},
+               pass_fds=pass_fds)
 
 
 def interrupt_session(session_id):
@@ -152,12 +154,56 @@ def pane_env(session_id):
     return entry["env"]
 
 
-def cli(binary, env, *args):
+def cli(binary, env, *args, split_output=None):
+    # Missing selectors in the TUI snapshot mean the default server.
+    child = {k: v for k, v in os.environ.items() if not k.startswith(("REX_", "HERDR_"))}
     try:
-        proc = subprocess.run([binary, *args], capture_output=True, text=True, env={**os.environ, **env})
+        if split_output is not None:
+            path, fd = split_output
+            # Let the terminal write the ID directly to disk even if its caller dies.
+            with path.open("w") as output:
+                proc = subprocess.run([binary, *args], stdout=output, stderr=subprocess.PIPE,
+                                      text=True, env={**child, **env}, pass_fds=(fd,))
+            return proc.returncode, path.read_text(errors="replace"), proc.stderr
+        proc = subprocess.run([binary, *args], capture_output=True, text=True, env={**child, **env})
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError as e:
+        if split_output is not None:
+            path.unlink(missing_ok=True)
+            raise RuntimeError(f"cannot start {binary}: {e}") from e
         return 127, "", str(e)
+
+
+class UnclosedSplit(RuntimeError):
+    """A split may have created a pane and cleanup is unconfirmed."""
+
+    def __init__(self, message, pane_id=None):
+        super().__init__(message)
+        self.pane_id = pane_id
+
+
+def split_id(backend, output, anchor):
+    try:
+        data = json.loads(output)
+        if backend.name == "herdr":
+            pane = data["result"]["pane"]["pane_id"]
+        else:
+            ids = data["block_ids"]
+            pane = ids[0] if isinstance(ids, list) and len(ids) == 1 else None
+    except (ValueError, KeyError, TypeError):
+        pane = None
+    original = backend_for_env(backend.env).coordinator_pane
+    if not isinstance(pane, str) or not pane or pane != pane.strip() or pane in (anchor, original):
+        raise UnclosedSplit(f"{backend.name} split returned no valid new pane ID; inspect the terminal before retrying")
+    return pane
+
+
+def split_result(backend, rc, out, err):
+    # A failed client may have lost the server's response after creation.
+    pane = split_id(backend, out, backend.coordinator_pane)
+    if rc:
+        raise UnclosedSplit(f"split exited {rc}; cannot confirm closure of {pane}: {err}", pane)
+    return pane
 
 
 class Herdr:
@@ -168,25 +214,24 @@ class Herdr:
         self.coordinator_pane = env["HERDR_PANE_ID"]
 
     def run(self, *args):
+        if args[:2] == ("pane", "split") and hasattr(self, "split_output"):
+            return cli("herdr", self.env, *args, split_output=self.split_output)
         return cli("herdr", self.env, *args)
 
     def open_pane(self, label, cwd, direction, ratio, argv):
         rc, out, err = self.run("pane", "split", self.coordinator_pane, "--direction", direction,
                                 "--ratio", str(ratio), "--no-focus", "--cwd", cwd)
-        pane_id = None
-        if rc == 0:
-            try:
-                pane_id = (json.loads(out).get("result", {}).get("pane") or {}).get("pane_id")
-            except (json.JSONDecodeError, AttributeError):
-                pane_id = None
-        if not pane_id:
-            raise RuntimeError(f"pane split failed: {err}")
+        pane_id = split_result(self, rc, out, err)
         self.run("pane", "rename", pane_id, label)
         # Not `agent start --kind opencode`: that resolves `opencode` on PATH, which may
         # be the wrong binary. The herdr TUI plugin still reports the agent's state.
         rc, out, err = self.run("pane", "run", pane_id, shlex.join(argv))
         if rc != 0:
-            self.run("pane", "close", pane_id)
+            close_rc, _, _ = self.close_pane(pane_id)
+            if close_rc:
+                raise UnclosedSplit(f"pane run failed; cannot confirm closure of {pane_id}", pane_id)
+            if hasattr(self, "split_output"):
+                self.split_output[0].unlink(missing_ok=True)
             raise RuntimeError(f"pane run failed: {err}")
         return pane_id
 
@@ -204,6 +249,8 @@ class Rex:
         self.session = env["REX_BLOCK"]
 
     def run(self, *args):
+        if args[0] == "split" and hasattr(self, "split_output"):
+            return cli("rex", self.env, *args, split_output=self.split_output)
         return cli("rex", self.env, *args)
 
     def open_pane(self, label, cwd, direction, ratio, argv):
@@ -211,10 +258,7 @@ class Rex:
                                 f"--split={'below' if direction == 'down' else 'right'}",
                                 "--ratio", str(round(ratio * 100)), "--focus=false", "-c", cwd,
                                 "--label", label, "--json", "--", *argv)
-        try:
-            return json.loads(out)["block_ids"][0]
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError):
-            raise RuntimeError(f"pane split failed: {err or out}")
+        return split_result(self, rc, out, err)
 
     def close_pane(self, pane):
         # By the pane's own session: the lead's pane may be gone, or in another one.
@@ -234,9 +278,37 @@ def open_session_pane(backend, label, cwd, direction, ratio, session_id):
     return backend.open_pane(label, cwd, direction, ratio, [opencode_bin(), "--session", session_id])
 
 
+def terminal_id(env):
+    if env.get("HERDR_ENV") == "1":
+        return "herdr", env.get("HERDR_SOCKET_PATH")
+    return "rex", env.get("REX_SERVER")
+
+
+def live_coordinator(env, pane):
+    try:
+        live = pane_env(current_session())
+    except RuntimeError:
+        return False
+    return bool(live and terminal_id(live) == terminal_id(env) and backend_for_env(live).coordinator_pane == pane)
+
+
+def pane_absent(terminal, pane, error):
+    if terminal.name == "herdr":
+        try:
+            response = json.loads(error)
+            return (response.get("error") or response).get("code") == "pane_not_found"
+        except (TypeError, ValueError, AttributeError):
+            return False
+    rc, ids, _ = terminal.run("block", "ls", "--all", "--quiet", "--short=false")
+    return rc == 0 and pane not in ids.splitlines()
+
+
 def close_session_pane(meta, pane):
     """Close a spawned pane, never the lead's own. Returns (closed_pane | None, error | None)."""
-    if not pane or pane == meta.get("coordinator_pane"):
+    if not pane or pane in (meta.get("coordinator_pane"), meta.get("split_from")):
         return None, "protected or missing pane"
-    rc, out, err = backend_for_env(meta["pane_env"]).close_pane(pane)
-    return (pane, None) if rc == 0 else (None, (err or out).strip())
+    terminal = backend_for_env(meta["pane_env"])
+    rc, out, err = terminal.close_pane(pane)
+    if rc == 0 or pane_absent(terminal, pane, err or out):
+        return pane, None
+    return None, (err or out).strip()

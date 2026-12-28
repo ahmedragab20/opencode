@@ -5,13 +5,26 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 _, method, route = sys.argv[1:4]
 body = json.loads(sys.argv[5]) if len(sys.argv) > 5 else {}
 path, hold = os.environ["FAKE_REX_STATE"], os.environ.get("FAKE_PROMPT_HOLD", "")
 parts = route.split("?")[0].strip("/").split("/")
+if parts[-1] == "session" and method == "POST" and os.path.exists(os.environ.get("FAKE_REJECT_CREATE", "")):
+    with open(os.environ["FAKE_REJECT_CREATE"]) as gate:
+        Path(gate.name + ".reached").touch()
+        fcntl.flock(gate, fcntl.LOCK_SH)
+    sys.exit("session creation refused")
 LEADS = {"ses_lead": "block:lead", "ses_lead2": "block:lead2"}
 EFFORTS = [{"id": e} for e in ("medium", "high", "xhigh", "max")]
+gate = os.environ.get("FAKE_CATALOG_HOLD")
+if gate and parts[-1] == "model" and "worktrees" in route:
+    Path(gate + ".reached").touch()
+    with open(gate) as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+if parts[-1] == "prompt" and os.path.exists(hold):
+    Path(hold + ".reached").touch()
 while parts[-1] == "prompt" and os.path.exists(hold):
     time.sleep(0.05)
 with open(path + ".lock", "w") as lock:
@@ -23,10 +36,18 @@ with open(path + ".lock", "w") as lock:
     sessions, out = st.setdefault("sessions", {}), {}
     if parts[-1] == "model":
         out = [{"providerID": "google-ai-plan", "id": "gemini-4-neon", "variants": EFFORTS[:3]},
-               {"providerID": "openai", "id": "gpt-6.3-astra", "variants": EFFORTS}]
+               {"providerID": "openai", "id": "gpt-6.3-astra", "variants": EFFORTS},
+               {"providerID": "google-ai-plan", "id": "gemini-helium", "variants": EFFORTS[:3]}]
+        if "worktrees" in route:
+            out.append({"providerID": "opencode", "id": "plain", "variants": []})
+        if os.environ.get("FAKE_SMALL_CATALOG") == ("worker" if "worktrees" in route else "caller"):
+            out[1]["variants"] = EFFORTS[:2]
     elif parts[-1] == "active":
-        # A worker's turn lasts until it reports or its pane is closed.
-        out = {s: {} for s, v in sessions.items() if v.get("busy") and not st["panes"][v["pane"]]["closed"]}
+        if os.environ.get("FAKE_LOSE_SECOND_PROBE"):
+            if st.get("probed"):
+                sys.exit("offline")
+            st["probed"] = True
+        out = {s: {} for s, v in sessions.items() if v.get("busy")}
     elif parts[-1] == "session" and method == "POST":
         if st["trust"]:
             sys.exit("the server refused the session")
@@ -35,9 +56,14 @@ with open(path + ".lock", "w") as lock:
     elif parts[-1] == "prompt" and parts[-2] in LEADS:
         st["sent"].append({"to": LEADS[parts[-2]], "text": body["text"]})
     elif parts[-1] == "prompt":
+        if os.environ.get("FAKE_NO_POST"):
+            sys.exit("delivery refused")
         sessions[parts[-2]]["busy"] = True
         st["panes"][sessions[parts[-2]]["pane"]]["prompt"] = body["text"]
-    elif parts[-1] == "interrupt":
+        if os.environ.get("FAKE_LOST_POST"):
+            json.dump(st, open(path, "w"))
+            sys.exit("lost response")
+    elif parts[-1] == "interrupt" or (parts[-1] == "wait" and not os.environ.get("FAKE_STILL_RUNNING")):
         sessions[parts[-2]]["busy"] = False
     json.dump(st, open(path, "w"), indent=1)
 print(json.dumps({"data": out}))
