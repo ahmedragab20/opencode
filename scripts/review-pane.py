@@ -25,7 +25,7 @@ import panes  # noqa: E402
 SCRIPT = os.path.abspath(__file__)
 TEMPLATE_PATH = os.path.join(os.path.dirname(SCRIPT), "reviewer-prompt.md")
 AGENT = "reviewer"
-MAX_ROUNDS = 16
+CYCLE_ROUNDS = 3
 EFFORTS = panes.EFFORTS
 # A BLOCKED run is kept this long so the next round can chain from it with --prev-run-id.
 BLOCKED_TTL = timedelta(days=3)
@@ -166,22 +166,53 @@ def make_run_id():
     return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
 
 
-def expand_template(run_id, nonce, run_dir, scope, task, cwd, swarm_model):
+def round_info(meta):
+    # Keep the cumulative round for existing callers and explicit total limits.
+    total = meta.get("round", 1)
+    cycle, offset = divmod(total - 1, CYCLE_ROUNDS)
+    return {"cycle": cycle + 1, "cycle_round": offset + 1,
+            "round": total, "max_rounds": meta.get("max_rounds")}
+
+
+def round_label(meta):
+    info = round_info(meta)
+    return f"cycle {info['cycle']}, round {info['cycle_round']}/{CYCLE_ROUNDS}"
+
+
+def expand_template(meta, run_dir):
     with open(TEMPLATE_PATH) as f:
         text = f.read()
+    cwd, scope, task = meta["cwd"], meta["scope"], meta["task"]
+    swarm_model = meta["swarm_model"]
+    if round_info(meta)["cycle_round"] == 1:
+        focus = "Initial review: " if meta["round"] == 1 else "Fresh full review: "
+        focus += ("start with `--stat`, then assess the entire current scope against the requirements. "
+                  "Report all confirmed blockers together.")
+    else:
+        focus = ("Follow-up: independently verify each prior blocker, counterevidence and direct effects of the fixes. "
+                 "Do not repeat the full review.")
+    if meta["prev_run_id"]:
+        prev = load_meta(meta["prev_run_id"]) or {}
+        findings = run_dir_for(meta["prev_run_id"]) / "findings.md"
+        if prev.get("cwd") == cwd and prev.get("scope") == scope and findings.is_file():
+            focus += f" Read only the **Blocking** section of `{findings}` for the original claims. Verify each independently."
+        elif not task.strip():
+            focus += " No prior findings or brief for this scope. Disclose this verification limit."
     values = {
-        "RUN_ID": run_id,
-        "NONCE": nonce,
+        "RUN_ID": meta["run_id"],
+        "NONCE": meta["nonce"],
+        "ROUND": round_label(meta),
+        "FOCUS": focus,
         "RUN_DIR": str(run_dir),
         "CWD": cwd,
         "SCRIPT": SCRIPT,
         "SCOPE_LABEL": scope or "(uncommitted changes: index, working tree, and untracked files)",
         "DIFF_CMD": f"git -C {cwd} diff {scope}" if scope else f"git -C {cwd} diff HEAD",
-        "UNTRACKED": "" if scope else ("Untracked files are part of the change too: list them with "
-                                       "`git status --porcelain` and read them in full."),
-        "TASK": f"- Extra instructions: {task}\n" if task else "",
-        "SWARM": ("You are the review lead. After reading the diff, decide the investigator count and "
-                  f"assignments for this round. Use `review-swarm` with `model={swarm_model}` for each investigation. "
+        "UNTRACKED": "" if scope else " Include relevant untracked files from `git status --porcelain`.",
+        "TASK": f"- Coordinator brief: {task}" if task else "",
+        "SWARM": ("You decide whether and how many investigators to use. Review straightforward changes yourself. "
+                  "Delegate only distinct questions that could change the verdict. "
+                  f"Use `review-swarm` with `model={swarm_model}` for each investigation. "
                   "Verify availability and the variant before dispatch. If unavailable, review "
                   "directly and report the limitation." if swarm_model else
                   "No swarm model configured. Review directly without delegation."),
@@ -196,12 +227,12 @@ def resolve_settings(args):
     config = json.loads(panes.CONFIG_PATH.read_text())
     model, effort = panes.configured_model(config, AGENT)
     swarm_model = config.get("agents", {}).get("swarm", {}).get("model")
-    cap = os.environ.get("REVIEW_PANE_MAX_ROUNDS") or MAX_ROUNDS
+    cap = os.environ.get("REVIEW_PANE_MAX_ROUNDS") or None
     if args.prev_run_id:
         prev = load_meta(args.prev_run_id) or {}
         model = prev.get("model") or model
         effort = prev.get("effort") or effort
-        cap = prev.get("max_rounds") or cap
+        cap = prev.get("max_rounds", cap)
         swarm_model = prev.get("swarm_model") or swarm_model
     model = args.model or model
     effort = args.effort or effort
@@ -211,12 +242,13 @@ def resolve_settings(args):
         raise RuntimeError("choose --effort for the review scope: " + ", ".join(EFFORTS))
     if effort not in EFFORTS:
         raise RuntimeError(f"invalid effort {effort!r} — expected one of {', '.join(EFFORTS)}")
-    try:
-        cap = int(cap)
-    except ValueError:
-        raise RuntimeError(f"invalid max rounds {cap!r} — expected a positive integer")
-    if cap < 1:
-        raise RuntimeError(f"invalid max rounds {cap} — expected a positive integer")
+    if cap is not None:
+        try:
+            cap = int(cap)
+        except ValueError:
+            raise RuntimeError(f"invalid max rounds {cap!r} — expected a positive integer")
+        if cap < 1:
+            raise RuntimeError(f"invalid max rounds {cap} — expected a positive integer")
     swarm_model = args.swarm_model or swarm_model
     if swarm_model:
         swarm_model = panes.model_label(panes.parse_model(swarm_model, None))
@@ -235,7 +267,7 @@ def next_round(prev_run_id, max_rounds):
     if verdict["verdict"] == "LGTM":
         raise RuntimeError(f"previous run {prev_run_id} was LGTM — loop is done")
     rnd = prev.get("round", 1) + 1
-    if rnd > max_rounds:
+    if max_rounds is not None and rnd > max_rounds:
         raise RuntimeError(f"round cap reached ({max_rounds}) — report open findings to the user")
     return rnd
 
@@ -292,8 +324,7 @@ def cmd_spawn(args):
         "scope": args.scope,
         "model": panes.model_label(model_ref),
         "swarm_model": swarm_model,
-        "round": rnd,
-        "max_rounds": max_rounds,
+        **round_info(meta),
         "next": (
             "END YOUR TURN NOW. Do not wait or poll. The reviewer queues a "
             f"REVIEW_RECORDED message on this session when it records; then run: "
@@ -308,12 +339,12 @@ def launch_reviewer(args, meta, rd, backend, model_ref, fd):
     save_json(rd / "meta.json", meta)
 
     prompt_file = rd / "reviewer-prompt.expanded.md"
-    atomic_write(prompt_file, expand_template(run_id, meta["nonce"], rd, args.scope, args.task, cwd, meta["swarm_model"]))
+    atomic_write(prompt_file, expand_template(meta, rd))
 
     try:
         # The session exists server-side before the pane opens; the pane only shows it.
         meta["reviewer_session"] = panes.create_session(
-            cwd, f"review:{run_id} (round {meta['round']}/{meta['max_rounds']})", AGENT, model_ref)
+            cwd, f"review:{run_id} ({round_label(meta)})", AGENT, model_ref)
         backend.split_output = (rd / "split.json", fd)
         meta["unresolved_split"] = True
         save_json(rd / "meta.json", meta)
@@ -404,8 +435,7 @@ def _done(meta, rd, verdict):
     return {
         "disposition": "done",
         "run_id": meta["run_id"],
-        "round": meta.get("round", 1),
-        "max_rounds": meta.get("max_rounds", MAX_ROUNDS),
+        **round_info(meta),
         "verdict": verdict["verdict"],
         "reason": verdict.get("reason", ""),
         "findings": _read_findings(rd),
@@ -558,6 +588,7 @@ def cmd_status(args):
     if meta is None:
         raise RuntimeError(f"unknown run: {run_id}")
     result = {k: v for k, v in meta.items() if k not in ("nonce", "pane_env")}
+    result.update(round_info(meta))
     result["verdict"] = load_verdict(run_id)
     result["has_findings"] = (run_dir_for(run_id) / "findings.md").exists()
     print(json.dumps(result))
@@ -576,8 +607,7 @@ def cmd_list(args):
                 "run_id": meta.get("run_id", d.name),
                 "created_at": meta.get("created_at"),
                 "state": meta.get("state"),
-                "round": meta.get("round", 1),
-                "max_rounds": meta.get("max_rounds", MAX_ROUNDS),
+                **round_info(meta),
                 "prev_run_id": meta.get("prev_run_id"),
                 "verdict": verdict["verdict"] if verdict else None,
                 "reviewer_pane": meta.get("reviewer_pane"),
@@ -595,12 +625,11 @@ def build_parser():
     sp.add_argument("--scope", default="")
     sp.add_argument("--task", default="")
     sp.add_argument("--cwd", default=None)
-    # Continue a review loop: round = previous run's round + 1, capped at the loop's max rounds.
-    sp.add_argument("--prev-run-id", default=None)
+    sp.add_argument("--prev-run-id", help="continue a BLOCKED review; every three rounds start a fresh full review")
     sp.add_argument("--model", metavar="PROVIDER/MODEL", help="override agents.reviewer.model for this review")
     sp.add_argument("--swarm-model", metavar="PROVIDER/MODEL#VARIANT", help="override agents.swarm.model for this review")
     sp.add_argument("--effort", choices=EFFORTS, help="choose for the review scope; later rounds inherit it")
-    sp.add_argument("--max-rounds", type=int, default=None)
+    sp.add_argument("--max-rounds", type=int, help="optional total limit across cycles (default: continue until LGTM)")
     sp.add_argument("--ratio", type=float, default=0.5)
     sp.add_argument("--direction", default="right", choices=["right", "down"])
     sp.set_defaults(func=cmd_spawn)

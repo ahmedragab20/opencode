@@ -283,16 +283,40 @@ class ReviewPane(unittest.TestCase):
         first = self.spawn("--effort=xhigh", "--swarm-model=example/flash#max",
                            "--task=Check ownership and routing.")
         prompt = self.api.call_args.args[2]["text"]
+        self.assertIn("round 1/3", prompt)
+        self.assertIn("Initial review:", prompt)
         self.assertIn("Check ownership and routing.", prompt)
-        decision = "You are the review lead. After reading the diff, decide the investigator count and assignments"
+        decision = "You decide whether and how many investigators to use. Review straightforward changes yourself."
         self.assertIn(decision, prompt)
-        review.save_json(review.run_dir_for(first["run_id"]) / "verdict.json", {"verdict": "BLOCKED"})
+        rd = review.run_dir_for(first["run_id"])
+        review.save_json(rd / "verdict.json", {"verdict": "BLOCKED"})
+        (rd / "findings.md").write_text("**Blocking**\nRecovery failed.")
         second = self.spawn("--prev-run-id="+first["run_id"], "--task=Verify the recovery fix.")
         prompt = self.api.call_args.args[2]["text"]
+        self.assertIn("round 2/3", prompt)
+        self.assertIn("Follow-up:", prompt)
+        self.assertIn("direct effects of the fixes", prompt)
+        self.assertNotIn("Initial review:", prompt)
         self.assertIn(decision, prompt)
         self.assertIn("Verify the recovery fix.", prompt)
         self.assertNotIn("Check ownership and routing.", prompt)
+        self.assertIn(f"only the **Blocking** section of `{rd}/findings.md`", prompt)
+        self.assertNotIn(review.load_meta(first["run_id"])["nonce"], prompt)
         self.assertEqual(second["swarm_model"], first["swarm_model"])
+
+    def test_followup_without_brief_uses_only_same_scope_findings(self):
+        first = self.spawn("--effort=medium")
+        rd = review.run_dir_for(first["run_id"])
+        review.save_json(rd / "verdict.json", {"verdict": "BLOCKED"})
+        (rd / "findings.md").write_text("**Blocking**\nRecovery failed.\n**Proposals**\nRename helper.")
+        self.spawn("--prev-run-id="+first["run_id"])
+        prompt = self.api.call_args.args[2]["text"]
+        self.assertIn(f"only the **Blocking** section of `{rd}/findings.md`", prompt)
+        self.assertNotIn("Rename helper.", prompt)
+        self.spawn("--prev-run-id="+first["run_id"], "--scope=--staged")
+        prompt = self.api.call_args.args[2]["text"]
+        self.assertNotIn(str(rd), prompt)
+        self.assertIn("verification limit", prompt)
 
     def test_existing_chain_picks_up_new_swarm_default(self):
         first = self.spawn("--effort=high")
@@ -307,8 +331,57 @@ class ReviewPane(unittest.TestCase):
         review.save_json(rd / "meta.json", old)
         self.assertEqual(self.spawn("--prev-run-id="+first["run_id"])["swarm_model"], "example/flash#max")
 
+    def test_blocked_reviews_start_new_cycles_until_lgtm(self):
+        run = self.spawn("--effort=xhigh", "--swarm-model=example/flash#max")
+        os.environ["REVIEW_PANE_MAX_ROUNDS"] = "3"
+        for total, (cycle, number) in enumerate([(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1)], 1):
+            self.assertEqual((run["cycle"], run["cycle_round"]), (cycle, number))
+            self.assertEqual((run["round"], run["max_rounds"]), (total, None))
+            self.assertEqual(run["model"], "example/reviewer#xhigh")
+            self.assertEqual(run["swarm_model"], "example/flash#max")
+            prompt = self.api.call_args.args[2]["text"]
+            self.assertIn(f"cycle {cycle}, round {number}/3", prompt)
+            if number == 1:
+                self.assertIn("entire current scope", prompt)
+                self.assertNotIn("Follow-up:", prompt)
+            else:
+                self.assertIn("Follow-up:", prompt)
+                self.assertIn("counterevidence", prompt)
+            if total > 1:
+                self.assertIn("Check the retry fix and the deduplication evidence.", prompt)
+                self.assertIn(f"`{previous_dir}/findings.md`", prompt)
+            if total == 7:
+                break
+            previous = run["run_id"]
+            previous_dir = review.run_dir_for(previous)
+            review.save_json(previous_dir / "verdict.json", {"verdict": "BLOCKED"})
+            (previous_dir / "findings.md").write_text("**Blocking**\nRetries can duplicate a charge.")
+            run = self.spawn("--prev-run-id="+previous, "--task=Check the retry fix and the deduplication evidence.")
+            self.assertEqual(review.load_meta(run["run_id"])["prev_run_id"], previous)
+        review.save_json(review.run_dir_for(run["run_id"]) / "verdict.json", {"verdict": "LGTM"})
+        with self.assertRaisesRegex(RuntimeError, "was LGTM"):
+            self.spawn("--prev-run-id="+run["run_id"])
+        with (mock.patch.object(review.panes, "cli", return_value=(0, "", "")),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            review.cmd_pickup(mock.Mock(run_id=run["run_id"]))
+        result = json.loads(out.getvalue())
+        self.assertEqual((result["cycle"], result["cycle_round"], result["verdict"]), (3, 1, "LGTM"))
+
+    def test_explicit_cap_counts_initial_review_and_survives_env_change(self):
+        os.environ["REVIEW_PANE_MAX_ROUNDS"] = "3"
+        run = self.spawn("--effort=high")
+        os.environ["REVIEW_PANE_MAX_ROUNDS"] = "5"
+        self.assertEqual(self.spawn("--effort=high")["max_rounds"], 5)
+        for number in (1, 2, 3):
+            self.assertEqual((run["round"], run["max_rounds"]), (number, 3))
+            review.save_json(review.run_dir_for(run["run_id"]) / "verdict.json", {"verdict": "BLOCKED"})
+            if number < 3:
+                run = self.spawn("--prev-run-id="+run["run_id"])
+        with self.assertRaisesRegex(RuntimeError, "round cap reached"):
+            self.spawn("--prev-run-id="+run["run_id"])
+
     def test_extend_blocked_chain_and_enforce_new_limit(self):
-        self.assertEqual(self.spawn("--effort=high")["max_rounds"], 16)
+        os.environ["REVIEW_PANE_MAX_ROUNDS"] = "5"
         run = self.spawn("--effort=xhigh", "--max-rounds=8")
         for number in range(2, 18):
             review.save_json(review.run_dir_for(run["run_id"]) / "verdict.json", {"verdict": "BLOCKED"})

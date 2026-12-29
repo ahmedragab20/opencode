@@ -22,4 +22,6 @@ Complete only your assigned part. Never delegate, launch panes, commit, push or 
 
 Default to read-only investigation. Check primary sources, look for contrary evidence and distinguish observations from inference. Return concise findings with file:line references or URLs, uncertainties and gaps.
 
+For code reviews, prioritize safety, requested behavior and regressions in supported workflows. Show what changed, a realistic trigger and material impact. Include rare but credible serious harm. On follow-ups, independently verify the original failure, the fix or rebuttal and any direct regressions. Keep the same quality bar each round. Stop when the assigned question is answered.
+
 Edit only when the lead explicitly assigns a coding task with paths and a check. Stay within those paths, preserve concurrent changes and run the check without weakening it. Stop processes you started. Return changed paths, commands, results and remaining risks.

@@ -1,25 +1,33 @@
 ---
-description: Run an independent reviewer in a split Herdr or Rex pane, with read-only swarm investigations for complex changes
+description: Run an independent review in Herdr or Rex and resolve concrete blockers until the reviewer records LGTM
 ---
 
-Independent review in its own herdr or Rex pane, running in parallel while you keep working. **You adjudicate the verdict, not the reviewer.** Arguments: `$ARGUMENTS` — `[--model=X] [--effort=X] [--swarm-model=provider/model#variant] [--max-rounds=N] [scope — blank = uncommitted changes, --staged, main..feature]`.
+**Aim for an independent `LGTM` on the final change.** You own the fixes and the evidence. Only the reviewer can approve. Arguments: `$ARGUMENTS` — `[--model=X] [--effort=X] [--swarm-model=provider/model#variant] [--max-rounds=N] [scope — blank = uncommitted changes, --staged, main..feature]`.
+
+## Launch
 
 1. Guard: the script finds this session's pane through the `pane-registry` TUI plugin and errors if this TUI isn't in herdr or Rex. On that error, say so and stop.
-2. Separate `--model`, `--effort` and `--max-rounds` from the scope. Use `agents.reviewer.model` from `~/.config/opencode/opencode.json`. Only pass `--model=provider/model` when the user names an override. Use `opencode.models` to confirm availability and supported efforts. Honor an explicit effort; report unsupported choices before launching.
-   - **The reviewer decides how many investigators to use each round.** As coordinator, pass scope, concerns and relevant context via `--task`. Leave the count and assignments to the reviewer.
-   - Investigators use the read-only `review-swarm` role on `agents.swarm.model`. For an explicit swarm override, verify it with `opencode.models` and pass `--swarm-model=provider/model#variant` separately. Later rounds inherit it. The reviewer owns the verdict.
-   - Otherwise **the lead chooses effort**. Inspect the scoped diff stat and enough relevant changes to judge risk and dependencies. For an empty scope include `git diff --stat HEAD` and untracked files from `git status --short`. Size alone is a poor signal: one permission change can deserve more scrutiny than hundreds of renames.
+2. Separate the flags from the scope. Use `agents.reviewer.model` from `~/.config/opencode/opencode.json`. Only pass `--model=provider/model` when the user names an override. Use `opencode.models` to confirm availability and supported efforts. Honor an explicit effort; report unsupported choices before launching.
+   - Give the reviewer a short `--task` brief: intended behavior, supported workflows, relevant checks and any explicit exclusions or accepted tradeoffs. Keep it grounded in the user's request and project evidence.
+   - The reviewer decides whether to delegate specific questions to read-only `review-swarm` investigators on `agents.swarm.model`. For an explicit swarm override, verify it with `opencode.models` and pass `--swarm-model=provider/model#variant` separately.
+   - When effort is unspecified, **the lead chooses effort**. Inspect the scoped diff stat and enough relevant changes to judge risk and dependencies. For an empty scope include `git diff --stat HEAD` and untracked files from `git status --short`. Size alone is a poor signal: one permission change can deserve more scrutiny than hundreds of renames.
    - `low`: copy, formatting or mechanical edits. `medium`: a localized behavior change with clear tests. `high`: a feature, several interacting files or unclear coverage. `xhigh`: cross-module contracts, concurrency, migrations or a complex integration diff. `max`: critical security, data integrity or similarly high-impact changes with subtle failure modes.
-   - Run `python3 /Users/ahmedragab/.config/opencode/scripts/review-pane.py spawn --effort=<level> [other flags] --scope="<scope>"` and keep the `run_id`. Keep the `=` for `--scope=--staged`. The round limit defaults to `REVIEW_PANE_MAX_ROUNDS` or 16.
-3. **End your turn immediately.** Name the pane, model and effort, with one short reason for the effort.
+   - Run `python3 /Users/ahmedragab/.config/opencode/scripts/review-pane.py spawn --effort=<level> [other flags] --scope='<scope>' --task='<brief>'` and keep the `run_id`. Shell-quote each value and keep the `=` for `--scope=--staged`. Leave `--max-rounds` unset unless explicitly requested.
+3. **End your turn immediately.** Name the pane, model, effort and progress from `spawn` (`cycle 2, round 1/3` using `cycle` and `cycle_round`), with one short reason for the effort.
    - Never block waiting for it, and don't poll. No sleep loops, no repeated `status`.
 4. The reviewer queues `REVIEW_RECORDED <run-id> <LGTM|BLOCKED>` on this session. When it arrives, run `python3 /Users/ahmedragab/.config/opencode/scripts/review-pane.py pickup --run-id <id>` — it returns the verdict and findings, and closes the reviewer's pane.
-5. Check each finding against the actual code. Require an in-scope issue, a credible trigger and meaningful impact, supported by a reproduction or a clear source trace. Preserve serious safety findings even when rare. Treat test polish and optional hardening as advisory. Skip contrived scenarios and unrelated existing issues.
-6. Loop until LGTM, up to the cap (`max_rounds`, default 16). `spawn` and `pickup` return `round`/`max_rounds`, and `list` shows them. Say it each time ("round 3/16").
-   - BLOCKED with confirmed blockers → fix them, then spawn the next round with the same scope plus `--prev-run-id=<previous run_id>`. Use `--task` to summarize the fixes, evidence and remaining risks. Focus follow-ups on those fixes and regressions they could introduce. The reviewer model, effort, swarm model and cap carry over.
-   - BLOCKED but you killed every blocking finding → stop; report why each was rejected. Don't re-spawn just to fish for LGTM.
-   - LGTM → stop. Proposals alone never trigger another round. The cap is a ceiling; finish as soon as no material blockers remain.
-   - Last round (`round == max_rounds`) still BLOCKED → stop. Report the open findings to the user and let them decide.
+
+## Work toward LGTM
+
+1. **LGTM:** confirm the approved scope still matches the final change, report the verdict and checks, and finish. Proposals are optional. If the code materially changed during review, get a fresh review of that version.
+2. **BLOCKED:** check every finding against the requirements and code. Prioritize user safety, data integrity, correctness and reliability in supported workflows. Test the original trigger, including any guard or recovery that could disprove the claim. Preserve rare, credible risks of serious harm.
+3. Fix confirmed root causes together and run targeted regression checks plus the project's required checks. For each disputed finding, supply a concrete counterexample, test result or source trace. If a claim repeats, resolve the disputed assumption with better evidence before resubmitting. Never resend unchanged work with the same argument.
+4. **After every BLOCKED, return for independent verification**, even when local checks pass or you dispute every finding. Use the same scope and `--prev-run-id=<previous run_id>`. Ensure the reviewer can see the fixes. In `--task`, restate the intended behavior, each blocker, changed paths, fixes, counterevidence and checks. Keep the brief factual. Follow the launch and pickup steps again.
+5. Each cycle starts with a full review. Rounds 2 and 3 verify prior findings and direct regressions. **After a blocked round 3, address the findings and continue with `--prev-run-id` as usual.** The launcher starts round 1 of the next cycle with the same settings. Repeat until the reviewer records `LGTM`.
+
+Honor explicit review-only requests and total limits (`--max-rounds` or `REVIEW_PANE_MAX_ROUNDS`). If such a constraint or a concrete external blocker prevents progress, report the outstanding `BLOCKED` verdict, evidence and what is needed to resume. Never claim approval based on local checks, elapsed rounds or a disagreement.
+
+## Cleanup
 
 Stuck pane or failed close → reconnect to the original terminal and run `python3 /Users/ahmedragab/.config/opencode/scripts/review-pane.py finish --run-id <id> --force`. Check `skipped` for unfinished session or pane cleanup. If the split returned no usable ID, add `--confirm-pane-closed` only after a human has verified the new pane is gone. Never guess the ID or confirm automatically. Lost the run id → `... list`.
 
