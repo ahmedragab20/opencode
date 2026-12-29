@@ -1,128 +1,200 @@
-# OpenCode config
+# OpenCode v2 on macOS
 
-Personal global config for [OpenCode](https://opencode.ai) v2.
+Personal [OpenCode](https://opencode.ai/docs/config) configuration for
+`~/.config/opencode`. The lead owns the final diff and verification. It can
+delegate work inside the session or open visible worker and review panes in
+Herdr or Rex.
 
-**Change the lead with `/models` in OpenCode.** The selection applies to this
-session. Standalone retries, `worker-pane.py spawn --model=lead`, orchestration
-tier 4 and the final escalation follow it on their next launch. Existing
-workers and independent reviews keep their own models.
+| To… | Use |
+| --- | --- |
+| Switch the lead for this session | `/models` |
+| Investigate independent questions in parallel | “Use a swarm to check …” |
+| Watch one scoped task run | “Run this in a worker pane …” |
+| Split a larger change across Git worktrees | “Orchestrate …” |
+| Get an independent verdict | `/review-pane`, `/review-pane --staged` or `/review-pane main..feature` |
+| Compare editable UI proposals locally | “Submit new design proposals …” |
 
-The global `provider.use` policies allow OpenAI (`openai`), Gemini
-(`google-ai-plan`) and OpenCode Go (`opencode-go`).
-Other providers stay unavailable even with saved accounts.
-This also applies to models used by tools, including image and video generation.
+## Models and delegation
 
-Change role models in `opencode.json` under `agents.<role>.model`.
-Use `provider/model` with an optional `#effort`. Agent files hold instructions and permissions.
+[opencode.json](opencode.json) sets the default `model` and each
+`agents.<role>.model`. [AGENTS.md](AGENTS.md) describes when to delegate.
+The [agent files](agents/) define instructions and permissions.
 
-- `model`: default for new sessions and fallback when the session model is unavailable. Build and Plan follow the session.
-- `agents.general`, `agents.compaction`, `agents.summary`, `agents.title`: separate built-in roles.
-- `agents.reviewer.model`: independent reviews. Leave off `#effort` so the lead chooses it for the scope.
-- `agents.worker.model`: worker subagents, worker panes and tiers 1–3.
-- `agents.explore.model`: read-only searches.
-- `agents.swarm.model`: swarm members and the secondary coding worker. Ask for a swarm to use this role in parallel. Otherwise the lead chooses when to use it.
+| Role | Configured model | Responsibility |
+| --- | --- | --- |
+| Build and Plan | Session selection, default `openai/gpt-6.3-astra` | Lead the task |
+| `explore` | `opencode-go/deepseek-v4.1-flash#max` | Read-only searches |
+| [swarm](agents/swarm.md) | `opencode-go/deepseek-v4.1-flash#max` | Investigate in parallel or edit explicitly assigned paths |
+| [worker](agents/worker.md) | `google-ai-plan/gemini-helium#high` | Scoped edits with a check, including repetitive work |
+| [reviewer](agents/reviewer.md) | `openai/gpt-6.3-astra` | Independently review a change at the effort chosen for its risk |
+| [review-swarm](agents/review-swarm.md) | Inherits `agents.swarm.model` in review panes | Answer a specific review question using read and search tools |
+| `general`, `summary`, `title` | `openai/gpt-6.3-astra` | Separately configurable built-in roles |
+| `compaction` | Session model | Reduce context when the input budget runs low |
 
-For `/review-pane`, the coordinator supplies the scope and concerns. The reviewer
-reads the diff each round and chooses how many investigators to use and what to
-assign them. Straightforward reviews can run solo. There is no fixed swarm size.
-`review-swarm` investigators use `agents.swarm.model` with read and search
-permissions only. Their assigned paths are instructions, not a filesystem sandbox.
-The reviewer checks their evidence and records the verdict.
-`--swarm-model=provider/model#variant` overrides only the investigators for this
-review chain.
+**For one task**, name the role and model in the request. “Use Helium for
+this swarm” applies to every member and retry in that swarm. For a model-only
+`swarm` or `explore` override, the lead checks for `max`, then `xhigh`, and
+asks before going lower. An unsupported explicit effort stops the launch.
 
-Standalone lead panes use the session's selected effort, or `high` when unset.
-`WORKER_PANE_MODEL` and `WORKER_PANE_EFFORT` do not override the roles.
-Tier 1 requests `medium`, tiers 3–4 `xhigh`, and the final escalation `max`.
-Automatic lead tiers step down when the selected model offers a lower maximum.
-Choose a worker that supports the requested tiers. Unsupported explicit
-efforts fail before launch. Orchestration preserves each explicit task model
-and effort across escalation; unpinned fields follow the new tier.
+**For a lasting change**, edit the role in `opencode.json` using
+`provider/model#effort`. Omit the suffix for the reviewer so the lead can
+choose effort per review. The old `WORKER_PANE_*` and `REVIEW_PANE_*` model
+and effort variables no longer select these roles.
 
-The lead interprets plain-language overrides for one task. For example, “swarm using
-Helium” runs every swarm member on Helium at `xhigh`, its highest available
-effort. The next swarm returns to its configured default. An orchestrated task can set
-`"model": "google-ai-plan/gemini-4-neon", "effort": "high"` without changing the default.
-The plan needs paths and checks; the skill documents manual verification.
-The lead chooses concurrency per run. Set `panes` to any positive integer or
-omit it for all ready tasks. `spawn --panes N` changes the count without
-interrupting running workers. Standalone worker limits apply separately.
-Orchestration blocks acceptance of out-of-scope files and requires fresh
-review after edits. Swarm members have editing tools for coding assignments.
-Their research-only instructions and path limits rely on compliance with
-the brief. Use `explore` for read-only searches. Worktrees isolate Git changes;
-they do not sandbox shell commands.
-The run log records each attempt's elapsed seconds and available OpenCode usage
-counters. USD is the reported session cost; subscription charges may differ.
+The global `provider.use` policy allows only `openai`, `google-ai-plan` and
+`opencode-go`, including models used by media tools. `claude-agent` models
+are disabled. Signing in to another provider leaves the policy in place.
 
-For `/review-pane`, the lead selects `low` through `max` based on risk and scope.
-When calling `review-pane.py spawn` directly, pass `--effort=<level>`. A follow-up
-with `--prev-run-id` keeps the same model and effort. Use `--model=provider/model`
-for a one-off override. The old `REVIEW_PANE_MODEL` and `REVIEW_PANE_EFFORT`
-environment variables no longer override the global role.
+## Workers and worktrees
 
-## Design and permissions
+The [pane registry](pane-registry/tui.js) identifies the Herdr or Rex pane
+showing the current session. Pane commands need a live match. Without one,
+use in-session workers. An independent pane review requires the terminal.
 
-Ask to “submit new design proposals” to use the shared `local-studio` skill.
-OpenDesign stores editable HTML and versioned reviews locally. Only an explicit
-share request authorizes sending selected boards to Cloudflare. Build is the
-only agent configured to use the read-only `studio` bridge and Cloudflare MCP.
-Use `opencode mcp list` for status
-and `/mcps` for sign-in. Keep account permissions scoped to the deployment.
+### One visible worker
 
-Run `studio` to launch or focus the OpenDesign desktop canvas on this Mac.
-`studio demo` opens Fieldnotes. `studio <folder>` selects a previously imported
-folder; use Open folder in Studio to grant access the first time.
-`studio status` checks the app and `studio stop` stops its dedicated services.
-`studio serve --dir docs/design --json` prints a URL without opening a tab.
-The dotfiles installer links `scripts/studio.py` as `~/.local/bin/studio`.
-The launcher uses the latest installed nvm
-Node 24. The MCP server runs separately in a macOS sandbox with access to
-numbered snapshots under `~/Ragab/Projects` and no network or write access.
+Ask for a [worker pane](skills/worker-pane/SKILL.md) with the intended result,
+allowed paths and a check. The lead collects the result with `pickup`, reads
+the diff and verifies the check. One retry can use the current lead with the
+original brief, failed diff, report and check output.
 
-The TUI auto-accepts prompts. Global `tool.use` denials still block matched
-destructive shell commands. Worker and reviewer profiles deny Cloudflare access.
-Shell matching covers commands OpenCode can inspect; it cannot isolate arbitrary
-scripts or the setup and verification commands run inside the orchestrator.
+`worker-pane.py spawn --model=lead` uses the session's selected effort or
+`high` if unset. Switching `/models` affects the next lead launch. Running
+workers and independent reviews keep their models.
 
-| Path | What it does |
-|------|--------------|
-| `opencode.json` | Allowed providers, model roles, compaction settings, tool policies and denied skills |
-| `cli.json` | TUI look and TUI plugins |
-| `AGENTS.md` | Shared rules, synced from `~/dotfiles/ai/AGENTS.md`. Edit the shared part there |
-| `agents/worker.md` | Scoped worker instructions and permissions |
-| `agents/swarm.md` | Parallel investigation and secondary coding instructions |
-| `agents/reviewer.md` | Independent review instructions and read-only code permissions |
-| `agents/review-swarm.md` | Read-only investigators for complex reviews |
-| `commands/review-pane.md` | `/review-pane`: a review in its own pane |
-| `skills/worker-pane/` | Runs a worker in its own pane, with a check and one retry on the current lead model. Only when I ask for a pane; repetitive work goes to the `worker` subagent |
-| `skills/orchestrate/` | Several workers at once, each in its own Git worktree |
-| `scripts/` | `worker-pane.py` and `orchestrate.py` reuse `~/dotfiles/ai/claude/scripts` with OpenCode's models and sessions. Tests: `python3 scripts/test_review_pane.py`, `python3 scripts/test_worker_pane.py`, `python3 scripts/tests/orchestrate/run.py` |
-| `pane-registry/` | TUI plugin that records which herdr or Rex pane shows each session |
-| `plugins/compact-at-240k.js` | Caps every model's window at 272k so compaction starts at 240k |
-| `plugins/herdr-agent-state.js`, `herdr-*`, `tui.jsonc` | Installed and checked by herdr. Don't edit |
+### Several workers
 
-`service.json` holds the background server's password and is ignored by Git.
+[Orchestration](skills/orchestrate/SKILL.md) starts from a Git checkout with
+no tracked changes. Give each task paths, a check and any dependencies. Ready
+tasks run in separate worktrees. Set `panes` to a positive limit or omit it
+to launch all ready tasks. `spawn --panes N` changes capacity while running
+workers finish.
 
-## Compaction
+| Tier | Use for | Model and effort |
+| --- | --- | --- |
+| 1 | Mechanical edits covered by a check | Worker, `medium` |
+| 2 (default) | Scoped features and fixes | Worker, configured effort |
+| 3 | Cross-module changes or concurrency | Worker, `xhigh` |
+| 4 | High-impact work a check might miss | Current lead, `xhigh` |
+| Final escalation | A failed tier 4 attempt | Current lead, `max` |
 
-Compaction follows the session model. The OpenAI provider requests native
-compaction for automatic and manual requests. Support depends on the model
-and deployment. Other providers use session-model summaries. Switching away
-from a native checkpoint can replay the original history. The `summary` and
-`title` agents have separate model settings.
+Automatic lead efforts step down to the highest supported level within the
+tier. Explicit task `model` and `effort` settings survive escalation independently.
+The lead reviews every diff. Out-of-scope files block acceptance, and edits
+after review require another review.
 
-It starts at `window - buffer`. The buffer is 32,000 tokens and the plugin caps the window at 272,000,
-so large models compact at 240,000. Models with a smaller window compact 32,000 tokens before their own
-limit: about 230,000 for a 262k model and 168,000 for a 200k one. To move the trigger, change `WINDOW` in the plugin.
+`finish` runs the goal check. On a feature branch it fast-forwards that
+branch. From the default branch or a detached HEAD it leaves the result on
+`orch/<slug>` for manual integration. The run log records elapsed time and
+available token and USD counters per attempt. Reported cost can differ from
+subscription charges.
 
-## After a change
+## Independent review
+
+Run [/review-pane](commands/review-pane.md) explicitly. With no scope it
+reviews uncommitted changes. The lead supplies the intended behavior,
+supported workflows, checks and tradeoffs, then selects `low` through `max`
+based on risk. Direct `review-pane.py spawn` calls require `--effort=<level>`.
+`--model=provider/model` selects the reviewer; `--swarm-model=provider/model#variant`
+selects only the investigators for that chain.
+
+The reviewer can work alone or delegate questions that could change the
+verdict. A blocker needs a link to the change, a credible trigger and material
+impact. Rare risks of serious harm count. The reviewer verifies the evidence.
+
+1. **`BLOCKED`:** reproduce each issue, fix confirmed causes and test disputed
+   claims. Record the requirements, fixes, checks and counterevidence in `--task`.
+2. **Resubmit:** keep the same scope and pass `--prev-run-id=<previous run_id>`.
+   The reviewer keeps the same model and effort. Passing local checks alone
+   cannot close a blocked review.
+3. **`LGTM`:** only the independent reviewer can record approval. Confirm the
+   approved scope still matches the final change.
+
+**Check the launcher's output for the round policy.** When `spawn` reports
+`cycle` and `cycle_round`, round 1 is a full review. Rounds 2 and 3 verify
+earlier findings and direct regressions. After a blocked third round, address
+the findings and resubmit as usual to start a fresh cycle. Cycles repeat
+until approval by default. `round` counts submissions across all cycles.
+Launchers that report only `round` and `max_rounds` default to 16 rounds.
+
+`--max-rounds=N` or `REVIEW_PANE_MAX_ROUNDS` sets a total limit. Existing
+chains retain their saved limit unless explicitly overridden. Reaching a
+limit leaves unresolved blockers open.
+
+### Recover a pane
+
+Use the relevant script's `list` and `pickup` commands if a notification is
+missing. Inspect the pane before retrying an uncertain delivery. For reviews,
+`finish` handles cleanup only; collect even a late verdict with `pickup`.
+Reconnect to the original terminal for cleanup and verify any missing pane ID
+manually. Chain a blocked review within three days before its record expires.
+
+## Studio and permissions
+
+The shared `local-studio` skill saves editable HTML boards and versioned
+reviews locally. Only the lead can share selected boards through Cloudflare,
+and only on an explicit request naming the boards and reviewers.
 
 ```sh
-opencode reload        # config, agents, skills and server plugins
-opencode debug config  # which files were loaded
+studio                           # Launch or focus the desktop canvas
+studio demo                      # Open the Fieldnotes sample
+studio docs/design               # Open a folder previously granted access
+studio serve --dir docs/design --json  # Print a local URL
+studio status                    # Check the desktop app
+studio stop                      # Stop the app and its dedicated services
 ```
 
-If `reload` says `Directory not found` for a deleted folder, such as an old worker's worktree, run it again: the first try drops the folder.
+Grant first access with **Open folder** in Studio. The dotfiles installer
+links [scripts/studio.py](scripts/studio.py) to `~/.local/bin/studio`. It
+uses the latest installed nvm Node 24. The separate read-only MCP bridge
+runs in a macOS sandbox with access to numbered snapshots under
+`~/Ragab/Projects` and no network or write access.
 
-Valid `cli.json` changes reload live. Reopen the TUI if a changed terminal plugin needs to be loaded again.
+Build alone has access to the Studio and Cloudflare MCP tools. Check
+connections with `opencode mcp list` and sign in through `/mcps`. Scope
+Cloudflare account permissions to the deployment.
+
+**The TUI auto-accepts permission prompts.** Global `tool.use` denials still
+block matched destructive commands. Shell matching cannot isolate arbitrary
+scripts or orchestration setup and check commands. Worktrees separate Git
+changes. Assigned paths are instructions; general swarm members have editing
+tools. Use `explore` for read-only searches.
+
+## Context and compaction
+
+Automatic compaction is on and background compaction is off. OpenAI requests
+native checkpoints for manual and automatic compaction where supported.
+Other providers summarize with the session model. Switching away from a
+native checkpoint can replay the original history.
+
+The [compaction plugin](plugins/compact-at-240k.js) caps the input window at
+272,000 tokens. `compaction.buffer` reserves 32,000, so the approximate
+trigger is **240,000 tokens** for large models and **168,000** for a 200,000
+token window. Change `WINDOW` for the cap or `compaction.buffer` for the reserve.
+
+## Maintenance
+
+- Edit [cli.json](cli.json) for the TUI, diff view and terminal plugins.
+  Herdr manages `herdr-*`, `plugins/herdr-agent-state.js` and `tui.jsonc`.
+- Edit the shared part of `AGENTS.md` in `~/dotfiles/ai/AGENTS.md`.
+  The worker and orchestration scripts also reuse `~/dotfiles/ai/claude/scripts`.
+- Keep `service.json` out of Git. It contains the background service password.
+
+Config changes reload live. To force a refresh or check which files loaded:
+
+```sh
+opencode reload
+opencode debug config
+```
+
+If a deleted worktree causes `Directory not found`, retry once after the first
+reload drops the stale path. Reopen the TUI if a changed terminal plugin
+needs to load again.
+
+Run the workflow tests from this directory:
+
+```sh
+python3 scripts/test_review_pane.py
+python3 scripts/test_worker_pane.py
+python3 scripts/tests/orchestrate/run.py
+```
