@@ -1,5 +1,6 @@
 """Exercise the OpenCode-specific lifecycle using the shared fixture and real subprocesses."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -7,12 +8,14 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
 from pathlib import Path
 
 import test_orchestrate as shared
+from qa_fixture import approve
 
 
 class Adapter(shared.PaneCase):
@@ -31,6 +34,203 @@ class Adapter(shared.PaneCase):
                                 env=self.env, cwd=self.repo, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return json.loads(result.stdout)
+
+    def test_scratch_cleans_installs_and_temp_on_success_and_failure(self):
+        out = self.run_script("start", self.plan("scratch", {"id": "a"}), "--hold")
+        head = out["qa"]["head"]
+        self.write("app.txt", "local edits")
+        script = """
+import json, os, sys, tempfile
+from pathlib import Path
+tmp = Path(tempfile.gettempdir())
+Path("node_modules").mkdir()
+(tmp / "build").write_text("generated")
+report = [os.environ["ORCH_HEAD"], Path("app.txt").read_text(), str(Path.cwd()), str(tmp)]
+(Path(os.environ["ORCH_EVIDENCE"]) / "report.json").write_text(json.dumps(report))
+sys.exit(int(sys.argv[1]))
+"""
+        self.env["OPENCODE_SESSION_ID"] = "ses_verifier"
+        for code in (0, 7):
+            result = self.run_script("scratch", "--head", head, "--", sys.executable, "-c", script, code,
+                                     ok=not code)
+            self.assertEqual(result["exit"], code)
+            report = json.loads((Path(result["evidence"]) / "report.json").read_text())
+            self.assertEqual(report[:2], [head, "one\n"])
+            for path in report[2:]:
+                self.assertFalse(Path(path).exists())
+        self.assertIn("stale", self.refused("scratch", "--head", "old", "--", "true"))
+        self.assertEqual((self.repo / "app.txt").read_text(), "local edits")
+        self.assertNotIn("orch-task/", self.git("branch"))
+
+    def test_killed_scratch_runner_keeps_verifier_live_until_abort_can_clean(self):
+        start = self.run_script("start", self.plan("lease", {"id": "a"}), "--hold")
+        rd = self.tmp / "orch" / start["run"]
+        other = rd / (".scratch-" + "b" * 24)
+        other.mkdir()
+        (other / "data").touch()
+        gate, ready = self.tmp / "gate", self.tmp / "ready"
+        script = """
+import fcntl, sys
+from pathlib import Path
+with open(sys.argv[1]) as lock:
+    Path(sys.argv[2]).write_text(str(Path.cwd().parent))
+    fcntl.flock(lock, fcntl.LOCK_SH)
+"""
+        with gate.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.cut_off("scratch", "--head", start["qa"]["head"], "--", sys.executable, "-c", script,
+                         str(gate), str(ready), when=lambda: ready.exists() and ready.stat().st_size > 0)
+            owned = Path(ready.read_text())
+            self.assertEqual(owned.parent, rd)
+            self.assertIn("still in use", self.refused("abort"))
+            self.assertTrue(owned.is_dir())
+        # Wait for the surviving verifier's lease to close, with a bounded timeout.
+        subprocess.run([sys.executable, "-c", "import fcntl,sys; fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX)",
+                        str(rd / ".scratch.lock")], check=True, timeout=10)
+        self.run_script("abort")
+        self.assertFalse(owned.exists())
+        self.assertFalse(owned.with_suffix(".owned").exists())
+        self.assertTrue((other / "data").exists())
+
+    def test_burst_isolation_handoff_and_qa(self):
+        tasks = [{"id": k, "phase": k, "check": f"test -s {k}/value"} for k in "abc"]
+        start = self.run_script("start", self.plan("burst", *tasks))
+        rows = start["tasks"]
+        self.assertEqual(len({r["worktree"] for r in rows}), 3)
+        for row in rows:
+            self.assertEqual(row["branch"], f"orch-task/burst/{row['id']}")
+            self.assertEqual(self.git("-C", row["worktree"], "branch", "--show-current").strip(), row["branch"])
+        # Release reporting workers and lead commands together, as during a burst of wake-ups.
+        gate = threading.Barrier(len(rows) + 8, timeout=30)
+        def report(row):
+            gate.wait()
+            self.work(row["run_id"], {row["id"] + "/value": "ok\n"})
+        def jot(i):
+            gate.wait()
+            return self.run_script("jot", "--todo", f"item {i}")["run"]
+        with ThreadPoolExecutor(max_workers=gate.parties) as pool:
+            reports = [pool.submit(report, row) for row in rows]
+            self.assertEqual(set(pool.map(jot, range(8))), {start["run"]})
+            for future in reports:
+                future.result()
+        watch = self.run_script("watch", "--interval=.1", "--max-minutes=.1")
+        self.assertEqual(watch["reports"], [r["run_id"] for r in rows])
+        result = self.run_script("jot", "--decision", "keep contracts stable", "--next", "review a")
+        self.assertEqual(set(result["jot"]["todos"].values()), {f"item {i}" for i in range(8)})
+        server = self.tmp / "rex.json"
+        data = json.loads(server.read_text())
+        data["dead"].append("block:lead")
+        server.write_text(json.dumps(data))
+        self.env["OPENCODE_SESSION_ID"] = "ses_lead2"
+        self.assertEqual(self.run_script("status")["jot"], result["jot"])
+        for row in rows:
+            self.run_script("review", "--run-id", row["run_id"])
+            self.run_script("accept", "--task", row["id"], "-m", "feat: add value")
+        self.assertIn("independent PASS", self.refused("finish"))
+        self.assertIn("independent", self.refused("qa", "--task=a", "--result=PASS", "--head",
+                      self.git("rev-parse", "HEAD").strip(), "--by=ses_lead", "--evidence=old lead"))
+        approve(self.run_script, finish=False)
+        self.assertIn("resolved todos", self.refused("finish"))
+        for i in result["jot"]["todos"]:
+            self.run_script("jot", "--resolve", i)
+        self.assertEqual(self.run_script("finish")["qa"]["need_lgtm"], [])
+        self.assertIn("keep contracts stable", Path(result["jot"]["path"]).read_text())
+
+    def test_evidence_is_current_and_independent(self):
+        self.run_script("start", self.plan("proof", {"id": "a"}), "--hold")
+        checks = self.run_script("done", "--task=a")["qa"]
+        args = ["qa", "--head", checks["head"], "--evidence", "tested installed CLI"]
+        phase = ["--phase=main", "--base", checks["base"], "--model=example/reviewer#max", "--result=LGTM"]
+        self.assertIn("PASS", self.refused(*args, *phase, "--by=reviewer"))
+        self.assertIn("independent", self.refused(*args, "--task=a", "--by=ses_lead", "--result=PASS"))
+        self.run_script(*args, "--task=a", "--by=tester", "--result=PASS")
+        self.assertIn("separate", self.refused(*args, *phase, "--by=tester"))
+        self.run_script(*args, *phase, "--by=reviewer")
+        self.run_script(*args, "--task=a", "--by=tester", "--result=FAIL")
+        self.assertIn("independent PASS", self.refused("finish"))
+        approve(self.run_script, finish=False)
+        self.run_script("plan", self.plan("proof", goal="updated acceptance criteria"))
+        self.assertIn("independent PASS", self.refused("finish"))
+        approve(self.run_script, finish=False)
+        self.write("app.txt", "changed\n")
+        self.git("commit", "-qam", "feat: change integration")
+        self.assertIn("stale", self.refused(*args, *phase, "--by=reviewer"))
+        self.assertIn("independent PASS", self.refused("finish"))
+        self.assertEqual(approve(self.run_script)["qa"]["need_pass"], [])
+
+    def test_recover_merge_before_status_save(self):
+        out = self.run_script("start", self.plan("merge", {"id": "a", "check": "test -s a/value"}))
+        rid = out["spawned"][0]["run_id"]
+        tree = self.work(rid, {"a/value": "ok\n"})
+        self.run_script("review", "--run-id", rid)
+        self.git("-C", str(tree), "commit", "-qm", "feat: value")
+        tip = self.git("-C", str(tree), "rev-parse", "HEAD").strip()
+        path = next((self.tmp / "orch").glob("*/state.json"))
+        state = json.loads(path.read_text())
+        state["tasks"]["a"]["candidate"] = {"sha": tip, "run_id": rid}
+        path.write_text(json.dumps(state))
+        self.assertEqual(self.run_script("status")["tasks"][0]["status"], "review")
+        self.git("merge", "--ff-only", tip)
+        result = self.run_script("status")
+        self.assertEqual(result["tasks"][0]["status"], "merged")
+        self.assertFalse(tree.exists())
+        self.assertEqual(result["qa"]["need_pass"], ["a"])
+
+    def test_finish_resumes_after_branch_deletion(self):
+        self.git("switch", "-qc", "feature")
+        self.run_script("start", self.plan("recover", {"id": "a"}), "--hold")
+        self.write("app.txt", "updated\n")
+        self.git("commit", "-qam", "feat: update")
+        self.run_script("done", "--task=a")
+        approve(self.run_script, finish=False)
+        # Simulate a cleanup error after landing: replace a disposable check log with a directory.
+        folder = next((self.tmp / "orch").glob("*/state.json")).parent
+        blocker = folder / "extra.check.log"
+        blocker.mkdir()
+        p = subprocess.run([sys.executable, str(shared.SCRIPTS / self.script), "finish"], cwd=self.repo,
+                           env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("orch/recover", self.git("branch"))
+        landing = self.run_script("status")["landing"]
+        self.assertEqual(landing["stage"], "cleanup")
+        self.assertIn("landing in progress", self.refused("abort"))
+        self.write("app.txt", "later work\n")
+        self.git("commit", "-qam", "feat: separate later work")
+        newer = self.git("rev-parse", "HEAD").strip()
+        blocker.rmdir()
+        result = self.run_script("finish")
+        self.assertEqual(result["landed"]["branch"], "feature")
+        self.assertEqual(result["qa"]["head"], landing["head"])
+        self.assertTrue(result["moved_after_landing"])
+        self.assertEqual(result["destination_head"], newer)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), newer)
+        self.assertEqual((folder / "log.md").read_text().count("## Result"), 1)
+
+    def test_index_change_cancelled_in_worktree_blocks_qa_and_finish(self):
+        self.run_script("start", self.plan("dirty", {"id": "a"}), "--hold")
+        checks = self.run_script("done", "--task=a")["qa"]
+        approve(self.run_script, finish=False)
+        self.write("pending.txt", "pending\n")
+        self.git("add", "pending.txt")
+        (self.repo / "pending.txt").unlink()
+        self.assertEqual(self.git("diff", "HEAD"), "")
+        self.assertIn("clean tracked", self.refused("qa", "--task=a", "--by=tester", "--result=PASS",
+                                                   "--head", checks["head"], "--evidence=retest"))
+        self.assertIn("clean tracked", self.refused("finish"))
+        self.assertEqual(self.git("show", ":pending.txt"), "pending\n")
+
+    def test_abort_resumes_after_empty_branch_deletion(self):
+        result = self.run_script("start", self.plan("empty", {"id": "a"}), "--hold")
+        blocker = Path(result["log"]).parent / "extra.check.log"
+        blocker.mkdir()
+        self.assertIn("progress saved", self.refused("abort"))
+        self.assertNotIn("orch/empty", self.git("branch"))
+        self.assertEqual(self.run_script("status")["aborting"]["stage"], "cleanup")
+        self.assertIn("abort in progress", self.refused("spawn"))
+        blocker.rmdir()
+        self.assertEqual(self.run_script("abort")["aborted"], result["run"])
+        self.assertEqual(self.git("branch", "--show-current").strip(), "main")
+        self.assertIn("no active", self.refused("status"))
 
     def test_parallel_standalone_spawns_reserve_one_slot(self):
         # Both launchers pass the initial admission check before either publishes.

@@ -20,6 +20,17 @@ CLAUDE = (Path.home() / SHARED).resolve()
 NEON, ASTRA = "google-ai-plan/gemini-4-neon", "openai/gpt-6.3-astra"
 SWAPS = {
     "e2e.py": [
+        ('def new_repo(name, branch=None):', '''from qa_fixture import approve
+
+def verify(repo, env=None):
+    approve(lambda *args: orch(repo, *args, env=env), finish=False)
+
+def new_repo(name, branch=None):'''),
+        ('fin = orch(repo, "finish")', 'verify(repo)\nfin = orch(repo, "finish")'),
+        ('ok("goal check fails" in orch', 'verify(repo)\nok("goal check fails" in orch'),
+        ('fin = orch(repo, "finish", env=LEAD2)', 'verify(repo, LEAD2)\nfin = orch(repo, "finish", env=LEAD2)'),
+        ('fin = orch(linked, "finish")', 'verify(linked)\nfin = orch(linked, "finish")'),
+        ('kept == ["log.md", "state.json"]', 'kept == ["jot.md", "log.md", "state.json"]'),
         # Scenario E returns to the original lead after D simulated its death.
         ('print("\\n== E: leftovers', 'rex_patch(lambda st: st["dead"].remove("block:lead"))\nprint("\\n== E: leftovers'),
         # This shared scenario exercises a dead worker. Rex pane loss alone
@@ -36,6 +47,8 @@ SWAPS = {
         ('"folder-trust" in st["failed"]["error"]', '"refused the session" in st["failed"]["error"]'),
     ],
     "test_orchestrate.py": [
+        ('class Orchestrate(', 'from qa_fixture import approve\n\nclass Orchestrate('),
+        ('self.run_script("finish")', 'approve(self.run_script)'),
         ("_spec.loader.exec_module(orch)", "_spec.loader.exec_module(orch)\norch = orch.core"),
         # OpenCode creates the session before splitting. Exercise a definite
         # rejection before any pane exists. Ambiguous exits are in adapter.py.
@@ -91,7 +104,8 @@ def main():
         (orch_dir / "bin").symlink_to(HERE / "bin")
         (orch_dir / "e2e.py").write_text(adapt(CLAUDE / "tests" / "orchestrate" / "e2e.py"))
         (orch_dir / "test_orchestrate.py").write_text(adapt(CLAUDE / "tests" / "orchestrate" / "test_orchestrate.py"))
-        (orch_dir / "adapter.py").write_text((HERE / "adapter.py").read_text())
+        for name in ("adapter.py", "qa_fixture.py"):
+            (orch_dir / name).write_text((HERE / name).read_text())
         (pane_dir / "harness.py").write_text(adapt(CLAUDE / "tests" / "pane_skills" / "harness.py"))
 
         drop = ("XDG_STATE_HOME", "OPENCODE_SESSION_ID", "FAKE_PROMPT_HOLD", "WORKER_PANE_MODEL", "WORKER_PANE_EFFORT")

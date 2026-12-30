@@ -8,11 +8,14 @@ Invoke as: python3 /Users/ahmedragab/.config/opencode/scripts/review-pane.py <su
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import hmac
 import json
 import os
 import secrets
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -28,7 +31,7 @@ AGENT = "reviewer"
 CYCLE_ROUNDS = 3
 EFFORTS = panes.EFFORTS
 # A BLOCKED run is kept this long so the next round can chain from it with --prev-run-id.
-BLOCKED_TTL = timedelta(days=3)
+RETENTION = timedelta(days=30)
 
 
 def root_dir():
@@ -87,11 +90,14 @@ def resolve_run_id(arg):
     if not root.exists():
         raise RuntimeError("no pending run found")
     candidates = [d.name for d in root.iterdir()
-                  if d.is_dir() and not (d / "verdict.json").exists()
-                  and (load_meta(d.name) or {}).get("state") in ("spawning", "reviewing")]
+                  if d.is_dir() and not (d / "collected").exists()
+                  and ((d / "verdict.json").exists() or
+                       (load_meta(d.name) or {}).get("state") in ("spawning", "reviewing"))]
     if not candidates:
         raise RuntimeError("no pending run found")
-    return sorted(candidates)[-1]
+    if len(candidates) > 1:
+        raise RuntimeError("multiple pending reviews; pass --run-id from list")
+    return candidates[0]
 
 
 def close_reviewer(meta, run_dir, *, confirmed=False):
@@ -162,6 +168,71 @@ def git_toplevel(cwd):
     return proc.stdout.strip()
 
 
+def snapshot(cwd, scope):
+    """Bind the verdict to resolved commits, or the exact live diff and untracked files."""
+    def git(*args):
+        proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True)
+        if proc.returncode:
+            raise RuntimeError("cannot resolve the review scope; check the checkout and revisions")
+        return proc.stdout
+
+    def revision(name):
+        return git("rev-parse", "--verify", "--end-of-options", (name or "HEAD") + "^{commit}").decode().strip()
+
+    if scope and scope not in ("--staged", "--cached"):
+        # Pin both endpoints, including a moving branch that currently has the same diff.
+        sep = "..." if "..." in scope else ".."
+        refs = scope.split(sep)
+        if scope.startswith("-") or len(refs) > 2:
+            raise RuntimeError("use --staged, a revision, or a revision range")
+        if len(refs) == 2:
+            return {"base": revision(refs[0]), "head": revision(refs[1]), "range": sep}
+    staged = scope in ("--staged", "--cached")
+    base = revision("HEAD" if staged else scope)
+    digest = hashlib.sha256()
+    cmd = ["git", "-C", cwd, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+           "--no-renames", "--binary", "--full-index", "--ignore-submodules=none"]
+    # The working copy may undo a staged edit. Hash both surfaces independently.
+    for cached in ([False, True] if not scope else [staged]):
+        diff = hashlib.sha256()
+        with subprocess.Popen([*cmd, *(["--cached"] if cached else []), base, "--"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            for block in iter(lambda: proc.stdout.read(131072), b""):
+                diff.update(block)
+            if proc.wait():
+                raise RuntimeError("could not fingerprint the review diff")
+        digest.update(diff.digest())
+    if not scope:
+        for name in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+            if not name:
+                continue
+            path = os.path.join(os.fsencode(cwd), name)
+            mode = os.lstat(path).st_mode
+            content = hashlib.sha256()
+            if stat.S_ISLNK(mode):
+                content.update(os.readlink(path))
+            elif stat.S_ISREG(mode):
+                with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f:
+                    for block in iter(lambda: f.read(131072), b""):
+                        content.update(block)
+            else:
+                raise RuntimeError("untracked special file or nested repository; narrow the review scope")
+            digest.update(b"\0" + name + b"\0" + str(mode).encode() + b"\0" + content.digest())
+    return {"base": base, "sha256": digest.hexdigest()}
+
+
+def checked_verdict(meta, verdict):
+    if not verdict or verdict["verdict"] != "LGTM":
+        return verdict
+    try:
+        if meta.get("snapshot") == snapshot(meta["cwd"], meta["scope"]):
+            return verdict
+    except (OSError, RuntimeError):
+        pass
+    return {**verdict, "verdict": "BLOCKED", "stale": True,
+            "reason": "reviewed snapshot changed or unavailable; start a fresh full review"}
+
+
 def make_run_id():
     return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
 
@@ -183,8 +254,11 @@ def expand_template(meta, run_dir):
     with open(TEMPLATE_PATH) as f:
         text = f.read()
     cwd, scope, task = meta["cwd"], meta["scope"], meta["task"]
+    pinned = meta["snapshot"]
+    diff_scope = (pinned["base"] + pinned["range"] + pinned["head"] if "range" in pinned
+                  else scope or "HEAD")
     swarm_model = meta["swarm_model"]
-    if round_info(meta)["cycle_round"] == 1:
+    if round_info(meta)["cycle_round"] == 1 or meta.get("full_review"):
         focus = "Initial review: " if meta["round"] == 1 else "Fresh full review: "
         focus += ("start with `--stat`, then assess the entire current scope against the requirements. "
                   "Report all confirmed blockers together.")
@@ -207,8 +281,8 @@ def expand_template(meta, run_dir):
         "CWD": cwd,
         "SCRIPT": SCRIPT,
         "SCOPE_LABEL": scope or "(uncommitted changes: index, working tree, and untracked files)",
-        "DIFF_CMD": f"git -C {cwd} diff {scope}" if scope else f"git -C {cwd} diff HEAD",
-        "UNTRACKED": "" if scope else " Include relevant untracked files from `git status --porcelain`.",
+        "DIFF_CMD": f"git -C {shlex.quote(cwd)} diff {shlex.quote(diff_scope)}",
+        "UNTRACKED": "" if scope else " Also inspect `git diff --cached HEAD` and relevant untracked files from `git status --porcelain`.",
         "TASK": f"- Coordinator brief: {task}" if task else "",
         "SWARM": ("You decide whether and how many investigators to use. Review straightforward changes yourself. "
                   "Delegate only distinct questions that could change the verdict. "
@@ -264,7 +338,7 @@ def next_round(prev_run_id, max_rounds):
     verdict = load_verdict(prev_run_id)
     if verdict is None:
         raise RuntimeError(f"previous run {prev_run_id} has no verdict yet")
-    if verdict["verdict"] == "LGTM":
+    if checked_verdict(prev, verdict)["verdict"] == "LGTM":
         raise RuntimeError(f"previous run {prev_run_id} was LGTM — loop is done")
     rnd = prev.get("round", 1) + 1
     if max_rounds is not None and rnd > max_rounds:
@@ -277,13 +351,18 @@ def cmd_spawn(args):
     env = panes.pane_env(coordinator_session)
     backend = panes.backend_for_env(env)
 
-    cwd = args.cwd or git_toplevel(os.getcwd())
+    cwd = git_toplevel(args.cwd or os.getcwd())
     model, effort, max_rounds, swarm_model = resolve_settings(args)
     model_ref = panes.parse_model(model, effort)
     rnd = next_round(args.prev_run_id, max_rounds)
 
     if not args.scope and not git_status_porcelain(cwd).strip():
         raise RuntimeError("working tree and index are clean — nothing to review")
+    pinned = snapshot(cwd, args.scope)
+    previous = load_meta(args.prev_run_id) if args.prev_run_id else None
+    prior = load_verdict(args.prev_run_id) if previous else None
+    full_review = bool(previous and (previous["cwd"] != cwd or previous["scope"] != args.scope
+                       or prior.get("stale") or prior["verdict"] == "LGTM"))
 
     run_id = make_run_id()
     nonce = secrets.token_hex(8)
@@ -302,6 +381,8 @@ def cmd_spawn(args):
         "reviewer_pane": None,
         "cwd": cwd,
         "scope": args.scope,
+        "snapshot": pinned,
+        "full_review": full_review,
         "task": args.task,
         "model": model,
         "effort": effort,
@@ -322,11 +403,13 @@ def cmd_spawn(args):
         "reviewer_pane": meta["reviewer_pane"],
         "reviewer_session": meta["reviewer_session"],
         "scope": args.scope,
+        "snapshot": pinned,
+        "full_review": full_review,
         "model": panes.model_label(model_ref),
         "swarm_model": swarm_model,
         **round_info(meta),
         "next": (
-            "END YOUR TURN NOW. Do not wait or poll. The reviewer queues a "
+            f"Start python3 {SCRIPT} watch --run-id {run_id} in the background and end your turn. The reviewer queues a "
             f"REVIEW_RECORDED message on this session when it records; then run: "
             f"python3 {SCRIPT} pickup --run-id {run_id}"
         ),
@@ -407,22 +490,40 @@ def cmd_record_verdict(args):
                 "findings_path": str(findings_path) if findings_path.exists() else None,
                 "recorded_at": now_iso(),
             }
+            verdict = checked_verdict(meta, verdict)
             save_json(verdict_path, verdict)
-            append_event(rd, "verdict_recorded", verdict=args.verdict)
+            append_event(rd, "verdict_recorded", verdict=verdict["verdict"])
             if meta["state"] in ("reviewing", "spawning"):
                 meta["state"] = "reviewed"
                 save_json(rd / "meta.json", meta)
 
-    notified = False
-    try:
-        panes.prompt_session(
-            meta["coordinator_session"],
-            f"REVIEW_RECORDED {run_id} {verdict['verdict']}. Run: python3 {SCRIPT} pickup --run-id {run_id}")
-        notified = True
-    except RuntimeError as e:
-        append_event(rd, "notify_failed", error=str(e))
-
+    if already_recorded:
+        verdict = checked_verdict(meta, verdict)
+    notified = notify(rd, verdict)
     print(json.dumps({**verdict, "already_recorded": already_recorded, "notified": notified}))
+
+
+def notify(rd, verdict):
+    """Delivery may be ambiguous. The immutable run ID makes duplicate wakes harmless."""
+    with file_lock(rd / ".notify.lock"):
+        for attempt in range(3):
+            meta = load_meta(rd.name)
+            session = meta["coordinator_session"]
+            delivery = panes.load_json(rd / "delivery.json") or {}
+            if (rd / "collected").exists() or (delivery.get("sent") and delivery.get("session") == session):
+                return True
+            try:
+                panes.prompt_session(session, f"REVIEW_RECORDED {rd.name} {verdict['verdict']}. "
+                                     f"Run: python3 {SCRIPT} pickup --run-id {rd.name}")
+            except (RuntimeError, OSError, ValueError):
+                append_event(rd, "notify_failed", attempt=attempt + 1)
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+            else:
+                save_json(rd / "delivery.json", {"session": session, "sent": True, "at": now_iso()})
+                return True
+        save_json(rd / "delivery.json", {"session": session, "sent": False, "at": now_iso()})
+        return False
 
 
 def _read_findings(rd):
@@ -432,11 +533,14 @@ def _read_findings(rd):
 
 def _done(meta, rd, verdict):
     closed, skipped = close_reviewer(meta, rd)
+    verdict = checked_verdict(meta, verdict)
     return {
         "disposition": "done",
         "run_id": meta["run_id"],
         **round_info(meta),
         "verdict": verdict["verdict"],
+        "stale": verdict.get("stale", False),
+        "snapshot": meta.get("snapshot"),
         "reason": verdict.get("reason", ""),
         "findings": _read_findings(rd),
         "reviewer_session": meta.get("reviewer_session"),
@@ -466,9 +570,77 @@ def _park(meta):
 
 def return_verdict(meta, verdict):
     rd = run_dir_for(meta["run_id"])
-    print(json.dumps(_done(meta, rd, verdict)), flush=True)
-    if verdict["verdict"] == "LGTM":
-        (rd / "collected").touch()
+    result = _done(meta, rd, verdict)
+    with file_lock(rd / ".delivery.lock"):
+        result["already_collected"] = (rd / "collected").exists()
+        print(json.dumps(result), flush=True)
+        if not result["already_collected"]:
+            (rd / "collected").touch()
+
+
+def adopt(rd, session):
+    """Change the wake destination only. Cleanup still needs the original terminal."""
+    with file_lock(rd / ".verdict.lock", blocking=False):
+        meta = load_meta(rd.name)
+        old = meta["coordinator_session"]
+        if old == session:
+            return
+        panes.pane_env(session)
+        try:
+            panes.pane_env(old)
+        except RuntimeError:
+            active = panes.api("GET", "/api/session/active")
+            if not isinstance(active, dict) or old in active:
+                raise RuntimeError("cannot confirm previous lead stopped")
+        else:
+            raise RuntimeError("previous lead is still open")
+        meta["coordinator_session"] = session
+        save_json(rd / "meta.json", meta)
+        append_event(rd, "lead_adopted", session=session)
+
+
+def cmd_watch(args):
+    """Background wake independent of prompt delivery. Never consume the findings."""
+    rd = run_dir_for(args.run_id)
+    if not load_meta(rd.name):
+        raise RuntimeError("unknown review run")
+    if args.interval <= 0 or args.max_minutes <= 0:
+        raise RuntimeError("positive interval and max-minutes required")
+    session = panes.current_session()
+    if args.adopt:
+        adopt(rd, session)
+    deadline, idle = time.monotonic() + 60 * args.max_minutes, False
+    while True:
+        meta = load_meta(rd.name)
+        if meta["coordinator_session"] != session:
+            message = "another lead owns this review; use watch --adopt only after it closes"
+        elif (rd / "collected").exists():
+            message = "already collected"
+        elif load_verdict(rd.name):
+            message = f"verdict available: pickup --run-id {rd.name}"
+        elif meta["state"] != "reviewing":
+            message = f"{meta['state']}: inspect status and cleanup"
+        elif time.monotonic() >= deadline:
+            message = "deadline reached; restart watch if still reviewing"
+        else:
+            try:
+                active = panes.api("GET", "/api/session/active")
+                if not isinstance(active, dict):
+                    raise RuntimeError("invalid activity")
+            except (RuntimeError, OSError, ValueError):
+                message = "activity unknown; restore connectivity and restart watch"
+            else:
+                missing = meta["reviewer_session"] not in active
+                if missing and idle:
+                    if load_verdict(rd.name):
+                        continue
+                    message = "reviewer inactive without verdict; inspect before retrying"
+                else:
+                    idle = missing
+                    time.sleep(min(args.interval, max(0, deadline - time.monotonic())))
+                    continue
+        print(json.dumps({"run_id": rd.name, "watch": message}))
+        return
 
 
 def cmd_wait(args):
@@ -502,7 +674,6 @@ def cmd_pickup(args):
         print(json.dumps(_park(meta)))
         return
     return_verdict(meta, verdict)
-    # Output is already returned, so a just-closed LGTM run can go now.
     auto_prune()
 
 
@@ -524,8 +695,7 @@ def cmd_finish(args):
 def prune_reason(run_dir, now):
     """Why a run dir can be deleted, or None to keep it.
 
-    LGTM once picked up (pane closed); BLOCKED once its verdict is BLOCKED_TTL old;
-    failed spawns once they are BLOCKED_TTL old. Pending runs and anything unreadable are kept.
+    Keep verdicts until delivery and cleanup, then for at least 30 days.
     """
     try:
         meta = load_meta(run_dir.name)
@@ -533,13 +703,13 @@ def prune_reason(run_dir, now):
         if meta is None or meta.get("state") == "cleanup-pending":
             return None
         if verdict is None:
-            if meta.get("state") in ("failed", "closed") and now - datetime.fromisoformat(meta["created_at"]) >= BLOCKED_TTL:
+            if meta.get("state") in ("failed", "closed") and now - datetime.fromisoformat(meta["created_at"]) >= RETENTION:
                 return "failed-expired"
             return None
-        if verdict["verdict"] == "LGTM" and meta.get("state") == "closed" and (run_dir / "collected").exists():
-            return "lgtm"
-        if verdict["verdict"] == "BLOCKED" and now - datetime.fromisoformat(verdict["recorded_at"]) >= BLOCKED_TTL:
-            return "blocked-expired"
+        if meta.get("state") == "closed" and verdict["verdict"] in ("LGTM", "BLOCKED"):
+            collected = datetime.fromtimestamp((run_dir / "collected").stat().st_mtime, timezone.utc)
+            if now - collected >= RETENTION:
+                return "review-expired"
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return None
@@ -589,7 +759,9 @@ def cmd_status(args):
         raise RuntimeError(f"unknown run: {run_id}")
     result = {k: v for k, v in meta.items() if k not in ("nonce", "pane_env")}
     result.update(round_info(meta))
-    result["verdict"] = load_verdict(run_id)
+    result["verdict"] = checked_verdict(meta, load_verdict(run_id))
+    result["collected"] = (run_dir_for(run_id) / "collected").exists()
+    result["delivery"] = panes.load_json(run_dir_for(run_id) / "delivery.json")
     result["has_findings"] = (run_dir_for(run_id) / "findings.md").exists()
     print(json.dumps(result))
 
@@ -609,12 +781,14 @@ def cmd_list(args):
                 "state": meta.get("state"),
                 **round_info(meta),
                 "prev_run_id": meta.get("prev_run_id"),
-                "verdict": verdict["verdict"] if verdict else None,
+                "recorded_verdict": verdict["verdict"] if verdict else None,
+                "collected": (d / "collected").exists(),
+                "cwd": meta.get("cwd"),
                 "reviewer_pane": meta.get("reviewer_pane"),
                 "reviewer_session": meta.get("reviewer_session"),
             })
     runs.sort(key=lambda r: r["run_id"], reverse=True)
-    print(json.dumps({"runs": runs[:20]}))
+    print(json.dumps({"runs": [r for i, r in enumerate(runs) if i < 20 or not r["collected"]]}))
 
 
 def build_parser():
@@ -647,6 +821,13 @@ def build_parser():
     # Default 0 = never block; the wake-up message is the handoff.
     w.add_argument("--timeout-ms", type=int, default=0)
     w.set_defaults(func=cmd_wait)
+
+    watch = sub.add_parser("watch")
+    watch.add_argument("--run-id", required=True)
+    watch.add_argument("--adopt", action="store_true")
+    watch.add_argument("--interval", type=float, default=30)
+    watch.add_argument("--max-minutes", type=float, default=360)
+    watch.set_defaults(func=cmd_watch)
 
     pk = sub.add_parser("pickup")
     pk.add_argument("--run-id", default=None)

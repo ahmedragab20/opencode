@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,13 @@ class ReviewPane(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        for value in ("before", "after"):
+            (self.repo / "app.txt").write_text(value)
+            self.git("add", "app.txt")
+            self.git("commit", "-qm", value)
         self.config = self.root / "opencode.json"
         self.configure("example/reviewer")
         self.api = mock.Mock(return_value={"id": "ses_review"})
@@ -40,8 +48,12 @@ class ReviewPane(unittest.TestCase):
     def configure(self, model):
         self.config.write_text(json.dumps({"agents": {"reviewer": {"model": model}}}))
 
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.repo, "-c", "user.name=fixture", "-c", "user.email=t@example.invalid",
+                        "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
     def spawn(self, *flags):
-        args = review.build_parser().parse_args(["spawn", "--scope=HEAD~1..HEAD", f"--cwd={self.root}", *flags])
+        args = review.build_parser().parse_args(["spawn", "--scope=HEAD~1..HEAD", f"--cwd={self.repo}", *flags])
         with contextlib.redirect_stdout(io.StringIO()) as out:
             review.cmd_spawn(args)
         return json.loads(out.getvalue())
@@ -51,6 +63,92 @@ class ReviewPane(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             review.cmd_finish(args)
         return json.loads(out.getvalue())
+
+    def record(self, run, verdict="LGTM"):
+        (review.run_dir_for(run) / "findings.md").write_text("test findings")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            review.cmd_record_verdict(mock.Mock(run_id=run, nonce=review.load_meta(run)["nonce"],
+                                                findings=None, verdict=verdict, reason="fixture"))
+        return json.loads(out.getvalue())
+
+    def command(self, name, run, *flags):
+        args = review.build_parser().parse_args([name, "--run-id", run, *flags])
+        with (mock.patch.object(review.panes, "cli", return_value=(0, "", "")),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            args.func(args)
+        return json.loads(out.getvalue())
+
+    def test_staged_scope_changed_after_recording(self):
+        f = self.repo / "app.txt"
+        f.write_text("one")
+        self.git("add", "app.txt")
+        run = self.spawn("--scope=--staged", "--effort=medium")["run_id"]
+        f.write_text("unstaged")
+        self.assertEqual(self.record(run)["verdict"], "LGTM")
+        self.git("add", "app.txt")
+        self.assertEqual(self.command("status", run)["verdict"]["verdict"], "BLOCKED")
+        picked = self.command("pickup", run)
+        self.assertEqual((picked["verdict"], picked["stale"]), ("BLOCKED", True))
+        self.assertTrue(self.spawn("--scope=--staged", "--prev-run-id", run)["full_review"])
+        self.assertIn("Fresh full review", self.api.call_args.args[2]["text"])
+
+    def test_untracked_and_range_drift_block_approval(self):
+        f = self.repo / "new file"
+        f.write_bytes(b"before\0")
+        run = self.spawn("--scope=", "--effort=medium")["run_id"]
+        f.write_bytes(b"after\0")
+        self.assertEqual(self.record(run)["verdict"], "BLOCKED")
+        run = self.spawn("--effort=medium")["run_id"]
+        self.git("commit", "--allow-empty", "-qm", "move head")
+        self.assertTrue(self.record(run)["stale"])
+
+    def test_index_only_drift_and_ambiguous_pickup(self):
+        f = self.repo / "app.txt"
+        f.write_text("staged")
+        self.git("add", "app.txt")
+        f.write_text("after")
+        run = self.spawn("--scope=", "--effort=medium")["run_id"]
+        self.assertEqual(self.record(run)["verdict"], "LGTM")
+        self.git("add", "app.txt")
+        self.assertTrue(self.command("status", run)["verdict"]["stale"])
+        self.spawn("--effort=medium")
+        with self.assertRaisesRegex(RuntimeError, "multiple pending reviews"):
+            review.resolve_run_id(None)
+
+    def test_watch_recovers_failed_delivery_and_uncollected_blockers_never_expire(self):
+        run = self.spawn("--effort=high")["run_id"]
+        rd = review.run_dir_for(run)
+        with (mock.patch.object(review.panes, "prompt_session", side_effect=RuntimeError("offline")) as send,
+              mock.patch.object(review.time, "sleep")):
+            self.assertFalse(self.record(run, "BLOCKED")["notified"])
+            self.assertEqual(send.call_count, 3)
+        self.assertFalse(self.command("status", run)["delivery"]["sent"])
+        self.assertIn("pickup", self.command("watch", run)["watch"])
+        self.command("finish", run)
+        later = review.datetime.now(review.timezone.utc) + review.timedelta(days=31)
+        self.assertIsNone(review.prune_reason(rd, later))
+        self.assertFalse(self.command("pickup", run)["already_collected"])
+        self.assertTrue(self.command("pickup", run)["already_collected"])
+        self.assertEqual(review.prune_reason(rd, later), "review-expired")
+
+    def test_watch_adoption_and_silent_reviewer(self):
+        run = self.spawn("--effort=medium")["run_id"]
+        os.environ["OPENCODE_SESSION_ID"] = "ses_new"
+        with self.assertRaisesRegex(RuntimeError, "still open"):
+            self.command("watch", run, "--adopt")
+        def lookup(sid):
+            if sid == "ses_lead":
+                raise RuntimeError("old pane gone")
+            return {"REX_BLOCK": "block:new"}
+        with mock.patch.object(review.panes, "pane_env", side_effect=lookup):
+            self.api.return_value = {"ses_lead": {}}
+            with self.assertRaisesRegex(RuntimeError, "previous lead"):
+                self.command("watch", run, "--adopt")
+            self.api.return_value = {}
+            self.assertIn("inactive", self.command("watch", run, "--adopt", "--interval=.01")["watch"])
+        self.record(run)
+        self.assertIn("ses_new", self.api.call_args.args[1])
+        self.assertEqual(review.load_meta(run)["coordinator_pane"], "block:lead")
 
     def test_unknown_split_needs_manual_confirmation(self):
         with (mock.patch.object(review.panes, "open_session_pane", open_pane),
@@ -96,7 +194,7 @@ class ReviewPane(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 review.cmd_pickup(mock.Mock(run_id=rd.name))
             self.assertEqual(json.loads(out.getvalue())["verdict"], "LGTM")
-            self.assertFalse(rd.exists())
+            self.assertTrue((rd / "collected").exists())
 
     def test_herdr_missing_pane_counts_as_closed_only_after_verified_absence(self):
         origin = {"HERDR_ENV": "1", "HERDR_PANE_ID": "lead", "HERDR_SOCKET_PATH": "original"}
@@ -111,7 +209,9 @@ class ReviewPane(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             review.cmd_wait(mock.Mock(run_id=run, timeout_ms=0))
         self.assertEqual(json.loads(out.getvalue())["verdict"], "LGTM")
-        self.assertEqual(review.prune_reason(review.run_dir_for(run), None), "lgtm")
+        now = review.datetime.now(review.timezone.utc)
+        self.assertIsNone(review.prune_reason(review.run_dir_for(run), now))
+        self.assertEqual(review.prune_reason(review.run_dir_for(run), now + review.RETENTION), "review-expired")
 
     def test_finish_cannot_race_split_or_prompt(self):
         def check_busy():
@@ -187,7 +287,8 @@ class ReviewPane(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             review.cmd_pickup(mock.Mock(run_id=run))
         self.assertEqual(json.loads(out.getvalue())["findings"], "late findings")
-        self.assertFalse(rd.exists())
+        self.assertTrue((rd / "collected").exists())
+        self.assertEqual((rd / "findings.md").read_text(), "late findings")
 
     def test_prune_rechecks_expired_run_after_late_verdict_and_skips_busy_writer(self):
         run = self.spawn("--effort=high")["run_id"]
@@ -213,7 +314,8 @@ class ReviewPane(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             review.cmd_pickup(mock.Mock(run_id=run))
         self.assertEqual(json.loads(out.getvalue())["reason"], "late")
-        self.assertFalse(rd.exists())
+        self.assertTrue((rd / "collected").exists())
+        self.assertEqual(review.load_verdict(run)["reason"], "late")
 
     def test_timed_wait_retries_busy_verdict_writer(self):
         run = self.spawn("--effort=high")["run_id"]
@@ -242,7 +344,7 @@ class ReviewPane(unittest.TestCase):
         self.assertIn(rd.name, str(error.exception))
         meta = review.load_meta(rd.name)
         self.assertEqual((meta["state"], meta["reviewer_pane"]), ("cleanup-pending", "review"))
-        later = review.datetime.fromisoformat(meta["created_at"]) + review.BLOCKED_TTL
+        later = review.datetime.fromisoformat(meta["created_at"]) + review.RETENTION
         self.assertIsNone(review.prune_reason(rd, later))
         args = review.build_parser().parse_args(["finish", "--run-id="+rd.name, "--force"])
         with (mock.patch.object(review.panes, "cli", return_value=(0, "", "")) as cli,

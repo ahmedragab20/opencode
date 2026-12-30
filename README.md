@@ -83,7 +83,32 @@ tier. Explicit task `model` and `effort` settings survive escalation independent
 The lead reviews every diff. Out-of-scope files block acceptance, and edits
 after review require another review.
 
-`finish` runs the goal check. On a feature branch it fast-forwards that
+Run state, notebooks and logs live in `~/.orchestrate/<run>/` by default.
+`ORCHESTRATE_HOME` overrides this shared directory for both clients. Each worker
+uses `orch-task/<slug>/<task>` in its own `.orchestrate/worktrees/<slug>/<task>`
+checkout under the main repository. Git ignores these via its local exclude file.
+`status` shows the branch, path, current attempt, QA requirements and lead
+notebook. Use
+`jot --todo "..." --decision "..." --next "..."` to checkpoint the handoff,
+`jot --note "..."` for observations and `jot --resolve N` to close a todo.
+After compaction or takeover, read `status` and the generated `jot.md`.
+`watch` returns a batch of pending reports; deduplicate by attempt ID.
+
+Use `scratch --head <qa.head> -- <command> [args...]` for foreground QA
+on a disposable Git archive. It removes the copy and its temporary files
+after success or failure. Keep small reports in `$ORCH_EVIDENCE`. The next
+`scratch`, `finish` or `abort` reclaims interrupted copies once QA is idle.
+External caches and manually created worktrees need separate cleanup.
+`sweep` reports leftovers; `sweep --fix` reports any failed removals.
+`start`, `finish` and `abort` prune closed run records, notebooks and evidence
+after 30 days by default (`ORCHESTRATE_LOG_TTL_DAYS`).
+
+`finish` requires all todos resolved, a recorded independent `PASS` per
+retained task and a separate `LGTM` per phase (default `main`) on the
+current integration commit. See [how to record QA](skills/orchestrate/SKILL.md#record-the-results).
+The lead verifies the agent identities and evidence. A new commit reopens
+all QA. The goal check runs before landing. If interrupted, use `status`
+then retry `finish` to resume the saved landing. On a feature branch it fast-forwards that
 branch. From the default branch or a detached HEAD it leaves the result on
 `orch/<slug>` for manual integration. The run log records elapsed time and
 available token and USD counters per attempt. Reported cost can differ from
@@ -112,7 +137,8 @@ impact. Rare risks of serious harm count. The reviewer verifies the evidence.
 
 **Check the launcher's output for the round policy.** When `spawn` reports
 `cycle` and `cycle_round`, round 1 is a full review. Rounds 2 and 3 verify
-earlier findings and direct regressions. After a blocked third round, address
+earlier findings and direct regressions unless `full_review` requests a full
+review after a stale approval or scope change. After a blocked third round, address
 the findings and resubmit as usual to start a fresh cycle. Cycles repeat
 until approval by default. `round` counts submissions across all cycles.
 Launchers that report only `round` and `max_rounds` default to 16 rounds.
@@ -127,7 +153,12 @@ Use the relevant script's `list` and `pickup` commands if a notification is
 missing. Inspect the pane before retrying an uncertain delivery. For reviews,
 `finish` handles cleanup only; collect even a late verdict with `pickup`.
 Reconnect to the original terminal for cleanup and verify any missing pane ID
-manually. Chain a blocked review within three days before its record expires.
+manually. Start `watch --run-id <id>` in the background to catch missed review
+notifications or silent reviewers. Use `--adopt` after the former lead closes.
+Review approval is bound to the scoped diff, including non-ignored untracked
+files for a working-tree review, or to both resolved commits for a range.
+Stale approvals return `BLOCKED` and require a full review. Uncollected
+verdicts survive pruning; closed reviews are kept for 30 days after collection.
 
 ## Studio and permissions
 
