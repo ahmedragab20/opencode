@@ -11,12 +11,13 @@
     },
     "explore": { "model": "opencode-go/deepseek-v4.1-flash#max" },
     "swarm": { "model": "opencode-go/deepseek-v4.1-flash#max" },
-    "worker": { "model": "google-ai-plan/gemini-helium#high" },
+    "review-swarm": { "model": "openai/gpt-6.1-terra#max" },
+    "worker": { "model": "openai/gpt-6.2-sol#high" },
     "reviewer": { "model": "openai/gpt-6.3-astra" },
     "general": { "model": "openai/gpt-6.3-astra" },
     "compaction": {},
-    "summary": { "model": "openai/gpt-6.3-astra" },
-    "title": { "model": "openai/gpt-6.3-astra" }
+    "summary": { "model": "openai/gpt-6-luna" },
+    "title": { "model": "openai/gpt-6-luna" }
   },
   "providers": {
     "claude-agent": {

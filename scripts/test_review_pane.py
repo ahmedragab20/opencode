@@ -366,6 +366,13 @@ class ReviewPane(unittest.TestCase):
                          [("reviewer", "example/reviewer#medium"), ("reviewer", "example/reviewer#medium"),
                           ("reviewer", "other/new-reviewer#xhigh")])
 
+    def test_investigators_prefer_review_swarm_over_swarm(self):
+        self.config.write_text(json.dumps({"agents": {"reviewer": {"model": "example/reviewer"},
+                                                     "swarm": {"model": "example/flash#max"},
+                                                     "review-swarm": {"model": "example/terra#max"}}}))
+        self.assertEqual(self.spawn("--effort=xhigh")["swarm_model"], "example/terra#max")
+        self.assertIn("`model=example/terra#max`", self.api.call_args.args[2]["text"])
+
     def test_investigators_follow_swarm_config_and_chain_override(self):
         self.config.write_text(json.dumps({"agents": {"reviewer": {"model": "example/reviewer"},
                                                      "swarm": {"model": "example/flash#max"}}}))

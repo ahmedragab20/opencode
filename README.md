@@ -66,13 +66,22 @@ Read `~/.orchestrate/<run>/jot.md`. Record the next step with `orch jot --next "
 <details>
 <summary><strong>Models and context</strong></summary>
 
-| Role | Default |
-| :--- | :--- |
-| Lead and [reviewer](agents/reviewer.md) | GPT-6.3 Astra |
-| `explore` and [swarm](agents/swarm.md) | DeepSeek V4.1 Flash · `max` |
-| [Worker](agents/worker.md) | Gemini Helium · `high` |
+| Role | Default model · effort | What it does |
+| :--- | :--- | :--- |
+| Lead (`build`) | GPT-6.3 Astra | Plans the work, writes code, integrates changes and verifies the result. |
+| `general` | GPT-6.3 Astra | Handles complex research and multi-step tasks. |
+| `explore` | DeepSeek V4.1 Flash · `max` | Searches the codebase and reports findings without editing files. |
+| [Swarm](agents/swarm.md) | DeepSeek V4.1 Flash · `max` | Investigates independent questions in parallel or implements isolated fixes. |
+| [Worker](agents/worker.md) | GPT-6.2 Sol · `high` | Applies repetitive edits across files, fixtures and tests. |
+| [Reviewer](agents/reviewer.md) | GPT-6.3 Astra | Checks the diff independently and decides the review verdict. |
+| [Review swarm](agents/review-swarm.md) | GPT-6.1 Terra · `max` | Traces one potential defect per investigator and reports evidence to the reviewer. Read-only. |
+| `summary` | GPT-6 Luna | Summarizes conversation activity. |
+| `title` | GPT-6 Luna | Names sessions for the session list. |
+| `compaction` | Inherited | Condenses long conversations so work can continue within the context window. |
 
-Name a model for one task or edit `agents.<role>.model` in [opencode.json](opencode.json) to change the default. [Automatic compaction](plugins/compact-at-240k.js) starts around 240k tokens on large models.
+Use `/models` to switch the lead or name a model for one delegated task. For persistent defaults, edit `model` (lead) or `agents.<role>.model` in [opencode.json](opencode.json). The [review pane](commands/review-pane.md) uses `agents.review-swarm.model` for investigators and falls back to `agents.swarm.model` if unset.
+
+[Automatic compaction](plugins/compact-at-240k.js) starts around 240k tokens on large models.
 
 </details>
 

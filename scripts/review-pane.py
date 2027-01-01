@@ -300,7 +300,8 @@ def resolve_settings(args):
     """The lead picks effort for the scope. Later rounds keep the same settings."""
     config = json.loads(panes.CONFIG_PATH.read_text())
     model, effort = panes.configured_model(config, AGENT)
-    swarm_model = config.get("agents", {}).get("swarm", {}).get("model")
+    agents = config.get("agents", {})
+    swarm_model = agents.get("review-swarm", {}).get("model") or agents.get("swarm", {}).get("model")
     cap = os.environ.get("REVIEW_PANE_MAX_ROUNDS") or None
     if args.prev_run_id:
         prev = load_meta(args.prev_run_id) or {}
@@ -801,7 +802,7 @@ def build_parser():
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--prev-run-id", help="continue a BLOCKED review; every three rounds start a fresh full review")
     sp.add_argument("--model", metavar="PROVIDER/MODEL", help="override agents.reviewer.model for this review")
-    sp.add_argument("--swarm-model", metavar="PROVIDER/MODEL#VARIANT", help="override agents.swarm.model for this review")
+    sp.add_argument("--swarm-model", metavar="PROVIDER/MODEL#VARIANT", help="override agents.review-swarm.model for this review")
     sp.add_argument("--effort", choices=EFFORTS, help="choose for the review scope; later rounds inherit it")
     sp.add_argument("--max-rounds", type=int, help="optional total limit across cycles (default: continue until LGTM)")
     sp.add_argument("--ratio", type=float, default=0.5)
